@@ -6,6 +6,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:share_plus/share_plus.dart';
@@ -586,17 +587,72 @@ class Store extends ChangeNotifier {
   List<Map<String, String>> cs = [], subs = [], posts = [], shorts = [], weather = [];
   Set<String> saved = {};
   Set<String> likedShorts = {};
+  Set<String> myAreas = {};
+  double fontSize = 18;
+  bool autoOffline = true, autoClean = true, offlineMode = false;
+  int limitMb = 500;
   bool loading = true;
   String? err;
+
+  Future<void> loadSettings() async {
+    final p = await SharedPreferences.getInstance();
+    fontSize = p.getDouble('font') ?? 18;
+    myAreas = (p.getStringList('areas') ?? []).toSet();
+    autoOffline = p.getBool('auto_off') ?? true;
+    autoClean = p.getBool('auto_clean') ?? true;
+    limitMb = p.getInt('limit_mb') ?? 500;
+    saved = (p.getStringList('saved') ?? []).toSet();
+    likedShorts = (p.getStringList('liked') ?? []).toSet();
+  }
+
+  Future<void> setFont(double v) async {
+    fontSize = v;
+    notifyListeners();
+    (await SharedPreferences.getInstance()).setDouble('font', v);
+  }
+
+  Future<void> toggleArea(String id) async {
+    myAreas.contains(id) ? myAreas.remove(id) : myAreas.add(id);
+    notifyListeners();
+    (await SharedPreferences.getInstance()).setStringList('areas', myAreas.toList());
+  }
+
+  Future<void> setAutoOffline(bool v) async {
+    autoOffline = v;
+    notifyListeners();
+    (await SharedPreferences.getInstance()).setBool('auto_off', v);
+  }
+
+  Future<void> setAutoClean(bool v) async {
+    autoClean = v;
+    notifyListeners();
+    (await SharedPreferences.getInstance()).setBool('auto_clean', v);
+  }
+
+  Future<void> setLimit(int mb) async {
+    limitMb = mb;
+    notifyListeners();
+    (await SharedPreferences.getInstance()).setInt('limit_mb', mb);
+  }
+
+  Future<void> resetLocal() async {
+    final p = await SharedPreferences.getInstance();
+    for (final k in ['saved', 'liked', 'me_name', 'me_mobile', 'areas']) {
+      await p.remove(k);
+    }
+    saved = {};
+    likedShorts = {};
+    myAreas = {};
+    notifyListeners();
+  }
 
   Future<void> load() async {
     loading = true;
     err = null;
     notifyListeners();
+    final p = await SharedPreferences.getInstance();
+    await loadSettings();
     try {
-      final p = await SharedPreferences.getInstance();
-      saved = (p.getStringList('saved') ?? []).toSet();
-      likedShorts = (p.getStringList('liked') ?? []).toSet();
       final r = await Future.wait([
         fetch('categories'),
         fetch('subcategories'),
@@ -613,8 +669,27 @@ class Store extends ChangeNotifier {
       posts = r[2].where(live).toList()..sort(newer);
       shorts = r[3].where(live).toList()..sort(newer);
       weather = r[4];
+      offlineMode = false;
+      await p.setString('cache', jsonEncode({'cs': cs, 'subs': subs, 'posts': posts, 'shorts': shorts}));
     } catch (e) {
-      err = 'Data load na thayo. Internet check karo.';
+      final c = p.getString('cache');
+      if (c != null) {
+        try {
+          final j = jsonDecode(c) as Map;
+          List<Map<String, String>> l(String k) =>
+              ((j[k] as List?) ?? []).map((e) => Map<String, String>.from(e as Map)).toList();
+          cs = l('cs');
+          subs = l('subs');
+          posts = l('posts');
+          shorts = l('shorts');
+          weather = [];
+          offlineMode = true;
+        } catch (_) {
+          err = 'Data load na thayo. Internet check karo.';
+        }
+      } else {
+        err = 'Data load na thayo. Internet check karo.';
+      }
     }
     loading = false;
     notifyListeners();
@@ -625,6 +700,10 @@ class Store extends ChangeNotifier {
     final p = await SharedPreferences.getInstance();
     await p.setStringList('saved', saved.toList());
     notifyListeners();
+    if (saved.contains(id) && autoOffline) {
+      final m = posts.where((x) => x['id'] == id);
+      if (m.isNotEmpty) offline.downloadArticle(m.first);
+    }
   }
 
   // real like count: shared in Firestore, one like per device
@@ -674,6 +753,293 @@ class Store extends ChangeNotifier {
 
 final store = Store();
 
+// ---------- Offline library (downloads) ----------
+String fmtBytes(int b) =>
+    b < 1048576 ? '${(b / 1024).round()} KB' : '${(b / 1048576).toStringAsFixed(1)} MB';
+
+String ago(int ms) {
+  final m = DateTime.now().difference(DateTime.fromMillisecondsSinceEpoch(ms)).inMinutes;
+  if (m < 2) return '\u0AB9\u0AAE\u0AA3\u0ABE\u0A82';
+  if (m < 60) return '$m \u0AAE\u0ABF\u0AA8\u0ABF\u0A9F \u0AAA\u0AB9\u0AC7\u0AB2\u0ABE\u0A82';
+  if (m < 1440) return '${m ~/ 60} \u0A95\u0AB2\u0ABE\u0A95 \u0AAA\u0AB9\u0AC7\u0AB2\u0ABE\u0A82';
+  return '${m ~/ 1440} \u0AA6\u0ABF\u0AB5\u0AB8 \u0AAA\u0AB9\u0AC7\u0AB2\u0ABE\u0A82';
+}
+
+class Offline extends ChangeNotifier {
+  List<Map<String, dynamic>> items = [];
+  final Map<String, double> progress = {};
+  Directory? _root;
+
+  Future<Directory> root() async {
+    _root ??= Directory('${(await getApplicationDocumentsDirectory()).path}/offline');
+    await _root!.create(recursive: true);
+    return _root!;
+  }
+
+  Future<void> init() async {
+    await store.loadSettings();
+    final p = await SharedPreferences.getInstance();
+    try {
+      items = (jsonDecode(p.getString('off_index') ?? '[]') as List)
+          .map((e) => Map<String, dynamic>.from(e as Map))
+          .toList();
+    } catch (_) {
+      items = [];
+    }
+    if (store.autoClean) {
+      final limit = DateTime.now().millisecondsSinceEpoch - 7 * 86400000;
+      for (final it in items.where((i) => (i['ts'] as int) < limit).toList()) {
+        await _delFiles(it);
+        items.remove(it);
+      }
+      await _save();
+    }
+    notifyListeners();
+  }
+
+  Future<void> _save() async {
+    final p = await SharedPreferences.getInstance();
+    await p.setString('off_index', jsonEncode(items));
+    notifyListeners();
+  }
+
+  int get used => items.fold<int>(0, (a, i) => a + (i['bytes'] as int));
+  int usedOf(String kind) =>
+      items.where((i) => i['kind'] == kind).fold<int>(0, (a, i) => a + (i['bytes'] as int));
+  bool has(String key) => items.any((i) => i['key'] == key);
+  bool busyKey(String key) => progress.containsKey(key);
+
+  List<String> articleImages(String? id) {
+    final it = items.where((i) => i['key'] == 'a:$id');
+    if (it.isEmpty) return [];
+    return ((it.first['files'] as List?) ?? []).cast<String>().where((f) => File(f).existsSync()).toList();
+  }
+
+  Map<String, dynamic>? editionFor(Map<String, dynamic> e) {
+    final it = items.where((i) => i['key'] == 'e:${e['date']}');
+    if (it.isEmpty) return null;
+    final files = (it.first['files'] as List).cast<String>();
+    if (files.isEmpty || files.any((f) => !File(f).existsSync())) return null;
+    return {
+      ...e,
+      'pages': files.where((f) => f.endsWith('.jpg')).toList(),
+      'pdf': files.firstWhere((f) => f.endsWith('.pdf'), orElse: () => ''),
+    };
+  }
+
+  Future<void> _delFiles(Map<String, dynamic> it) async {
+    final files = ((it['files'] as List?) ?? []).cast<String>();
+    for (final f in files) {
+      try {
+        await File(f).delete();
+      } catch (_) {}
+    }
+    if (files.isNotEmpty) {
+      try {
+        await File(files.first).parent.delete(recursive: true);
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _trim(String keep) async {
+    if (store.limitMb <= 0) return;
+    final limit = store.limitMb * 1048576;
+    while (used > limit) {
+      final victims = items.where((i) => i['key'] != keep).toList();
+      if (victims.isEmpty) break;
+      victims.sort((a, b) => (a['ts'] as int).compareTo(b['ts'] as int));
+      await _delFiles(victims.first);
+      items.remove(victims.first);
+    }
+  }
+
+  Future<void> remove(String key) async {
+    final it = items.where((i) => i['key'] == key).toList();
+    for (final x in it) {
+      await _delFiles(x);
+      items.remove(x);
+    }
+    await _save();
+  }
+
+  Future<void> clearAll() async {
+    for (final it in items.toList()) {
+      await _delFiles(it);
+    }
+    items = [];
+    await _save();
+  }
+
+  Future<String?> downloadEdition(Map<String, dynamic> e) async {
+    final key = 'e:${e['date']}';
+    if (has(key) || busyKey(key)) return null;
+    progress[key] = 0;
+    notifyListeners();
+    try {
+      final dir = Directory('${(await root()).path}/epaper/${e['date']}');
+      await dir.create(recursive: true);
+      final pages = (e['pages'] as List).cast<String>();
+      final urls = [...pages, '${e['pdf']}'];
+      var total = 0;
+      final files = <String>[];
+      for (var i = 0; i < urls.length; i++) {
+        final name = i < pages.length ? 'page-${i + 1}.jpg' : 'paper.pdf';
+        final r = await http.get(Uri.parse(urls[i]));
+        if (r.statusCode != 200) throw Exception('HTTP ${r.statusCode}');
+        final f = File('${dir.path}/$name');
+        await f.writeAsBytes(r.bodyBytes);
+        total += r.bodyBytes.length;
+        files.add(f.path);
+        progress[key] = (i + 1) / urls.length;
+        notifyListeners();
+      }
+      items.removeWhere((i) => i['key'] == key);
+      items.insert(0, {
+        'key': key,
+        'kind': 'epaper',
+        'title': '${e['title']}',
+        'sub': '${e['count']} \u0AB8\u0AAE\u0ABE\u0A9A\u0ABE\u0AB0 \u2022 ${pages.length} \u0AAA\u0ABE\u0AA8\u0ABE',
+        'ts': DateTime.now().millisecondsSinceEpoch,
+        'bytes': total,
+        'files': files,
+        'data': e,
+      });
+      await _trim(key);
+      progress.remove(key);
+      await _save();
+      return null;
+    } catch (_) {
+      progress.remove(key);
+      notifyListeners();
+      return '\u0AA1\u0ABE\u0A89\u0AA8\u0AB2\u0ACB\u0AA1 \u0AA8 \u0AA5\u0AAF\u0AC1\u0A82. \u0A87\u0AA8\u0ACD\u0A9F\u0AB0\u0AA8\u0AC7\u0A9F \u0AA4\u0AAA\u0ABE\u0AB8\u0ACB.';
+    }
+  }
+
+  Future<String?> downloadArticle(Map<String, String> p) async {
+    final id = p['id'] ?? '';
+    final key = 'a:$id';
+    if (id.isEmpty || has(key) || busyKey(key)) return null;
+    progress[key] = 0;
+    notifyListeners();
+    try {
+      final dir = Directory('${(await root()).path}/articles/$id');
+      await dir.create(recursive: true);
+      final urls = remoteImgs(p).take(6).toList();
+      var total = jsonEncode(p).length;
+      final files = <String>[];
+      for (var i = 0; i < urls.length; i++) {
+        try {
+          final r = await http.get(Uri.parse(urls[i]));
+          if (r.statusCode == 200) {
+            final f = File('${dir.path}/img-$i.jpg');
+            await f.writeAsBytes(r.bodyBytes);
+            files.add(f.path);
+            total += r.bodyBytes.length;
+          }
+        } catch (_) {}
+        progress[key] = (i + 1) / urls.length;
+        notifyListeners();
+      }
+      if (files.isEmpty) {
+        final f = File('${dir.path}/article.json');
+        await f.writeAsString(jsonEncode(p));
+        files.add(f.path);
+      }
+      items.removeWhere((i) => i['key'] == key);
+      items.insert(0, {
+        'key': key,
+        'kind': 'article',
+        'title': p['title'] ?? '',
+        'sub': '${store.catName(p['categoryId'])} \u2022 ${urls.length} \u0AAB\u0ACB\u0A9F\u0ABE',
+        'ts': DateTime.now().millisecondsSinceEpoch,
+        'bytes': total,
+        'files': files,
+        'data': p,
+      });
+      await _trim(key);
+      progress.remove(key);
+      await _save();
+      return null;
+    } catch (_) {
+      progress.remove(key);
+      notifyListeners();
+      return '\u0AA1\u0ABE\u0A89\u0AA8\u0AB2\u0ACB\u0AA1 \u0AA8 \u0AA5\u0AAF\u0AC1\u0A82. \u0A87\u0AA8\u0ACD\u0A9F\u0AB0\u0AA8\u0AC7\u0A9F \u0AA4\u0AAA\u0ABE\u0AB8\u0ACB.';
+    }
+  }
+
+  Future<int> syncNow() async {
+    var n = 0;
+    try {
+      final r = await http.get(Uri.parse('$epaperBase/latest.json?t=${DateTime.now().millisecondsSinceEpoch}'));
+      if (r.statusCode == 200) {
+        final e = Map<String, dynamic>.from(jsonDecode(r.body) as Map);
+        if (!has('e:${e['date']}')) {
+          await downloadEdition(e);
+          n++;
+        }
+      }
+    } catch (_) {}
+    for (final p in store.posts.take(10)) {
+      if (!has('a:${p['id']}')) {
+        await downloadArticle(p);
+        n++;
+      }
+    }
+    return n;
+  }
+}
+
+final offline = Offline();
+
+class OfflineBtn extends StatelessWidget {
+  final Map<String, dynamic> e;
+  const OfflineBtn({super.key, required this.e});
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+        listenable: offline,
+        builder: (_, __) {
+          final key = 'e:${e['date']}';
+          if (offline.busyKey(key)) {
+            return Padding(
+              padding: const EdgeInsets.all(12),
+              child: SizedBox(
+                  width: 22,
+                  height: 22,
+                  child: CircularProgressIndicator(
+                      value: offline.progress[key], strokeWidth: 2.5, color: red)),
+            );
+          }
+          if (offline.has(key)) {
+            return IconButton(
+                tooltip: '\u0A91\u0AAB\u0AB2\u0ABE\u0A87\u0AA8 \u0AB8\u0AC7\u0AB5 \u0A9B\u0AC7',
+                onPressed: () => snack(context, '\u0A91\u0AAB\u0AB2\u0ABE\u0A87\u0AA8 \u0AB8\u0AC7\u0AB5 \u0A9B\u0AC7. \u0AA1\u0ABE\u0A89\u0AA8\u0AB2\u0ACB\u0AA1 \u0AAE\u0AC7\u0AA8\u0AC7\u0A9C\u0AB0\u0AAE\u0ABE\u0A82\u0AA5\u0AC0 \u0AB9\u0A9F\u0ABE\u0AB5\u0AC0 \u0AB6\u0A95\u0ABE\u0AAF.'),
+                icon: const Icon(Icons.download_done, color: Color(0xFF1D7A46)));
+          }
+          return IconButton(
+              tooltip: '\u0A91\u0AAB\u0AB2\u0ABE\u0A87\u0AA8 \u0AA1\u0ABE\u0A89\u0AA8\u0AB2\u0ACB\u0AA1',
+              onPressed: () async {
+                final m = await offline.downloadEdition(e);
+                if (context.mounted) snack(context, m ?? '\u0A91\u0AAB\u0AB2\u0ABE\u0A87\u0AA8 \u0AB8\u0AC7\u0AB5 \u0AA5\u0AAF\u0AC1\u0A82');
+              },
+              icon: const Icon(Icons.download_for_offline, color: red));
+        },
+      );
+}
+
+String thumbOf(Map<String, dynamic> e) {
+  final le = offline.editionFor(e);
+  return ((le ?? e)['pages'] as List).cast<String>().first;
+}
+
+Future<void> openPdf(String u) async {
+  if (u.startsWith('/')) {
+    await SharePlus.instance.share(ShareParams(files: [XFile(u)]));
+  } else {
+    await openLink(u);
+  }
+}
+
+
 // ---------- Helpers ----------
 String fdate(String? iso) {
   final d = DateTime.tryParse(iso ?? '');
@@ -683,7 +1049,7 @@ String fdate(String? iso) {
   return '${l.day} ${m[l.month - 1]} ${l.year}';
 }
 
-List<String> imgsOf(Map<String, String> p) {
+List<String> remoteImgs(Map<String, String> p) {
   final s = (p['images'] ?? '')
       .split('\n')
       .map((e) => e.trim())
@@ -691,6 +1057,19 @@ List<String> imgsOf(Map<String, String> p) {
       .toList();
   if (s.isEmpty && (p['imageUrl'] ?? '').isNotEmpty) s.add(p['imageUrl']!);
   return s;
+}
+
+List<String> imgsOf(Map<String, String> p) {
+  final loc = offline.articleImages(p['id']);
+  return loc.isNotEmpty ? loc : remoteImgs(p);
+}
+
+Widget pic(String u,
+    {BoxFit fit = BoxFit.cover, double? width, double? height, Alignment alignment = Alignment.center}) {
+  Widget err(BuildContext c, Object e, StackTrace? st) => Container(color: Colors.black12);
+  return u.startsWith('/')
+      ? Image.file(File(u), width: width, height: height, fit: fit, alignment: alignment, errorBuilder: err)
+      : Image.network(u, width: width, height: height, fit: fit, alignment: alignment, errorBuilder: err);
 }
 
 Widget badge(String t) => Container(
@@ -703,16 +1082,18 @@ Widget badge(String t) => Container(
 
 Widget netImg(String u) => ClipRRect(
       borderRadius: BorderRadius.circular(12),
-      child: Image.network(u,
-          width: double.infinity,
-          fit: BoxFit.cover,
-          errorBuilder: (_, __, ___) => const SizedBox.shrink(),
-          loadingBuilder: (c, w, pr) => pr == null
-              ? w
-              : Container(
-                  height: 200,
-                  color: Colors.black12,
-                  child: const Center(child: CircularProgressIndicator(color: red, strokeWidth: 2)))),
+      child: u.startsWith('/')
+          ? Image.file(File(u), width: double.infinity, fit: BoxFit.cover)
+          : Image.network(u,
+              width: double.infinity,
+              fit: BoxFit.cover,
+              errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+              loadingBuilder: (c, w, pr) => pr == null
+                  ? w
+                  : Container(
+                      height: 200,
+                      color: Colors.black12,
+                      child: const Center(child: CircularProgressIndicator(color: red, strokeWidth: 2)))),
     );
 
 class Embed {
@@ -817,7 +1198,14 @@ PreferredSizeWidget kAppBar() => AppBar(
         ),
       ]),
       actions: [
-        IconButton(onPressed: store.load, icon: const Icon(Icons.refresh, color: onSurf))
+        IconButton(onPressed: store.load, icon: const Icon(Icons.refresh, color: onSurf)),
+        Builder(
+          builder: (c) => IconButton(
+            onPressed: () =>
+                Navigator.of(c).push(MaterialPageRoute(builder: (_) => const SettingsPage())),
+            icon: const Icon(Icons.person_outline, color: onSurf),
+          ),
+        ),
       ],
       bottom: PreferredSize(
           preferredSize: const Size.fromHeight(1),
@@ -943,6 +1331,7 @@ class _ShellState extends State<Shell> {
   void initState() {
     super.initState();
     store.load();
+    offline.init();
   }
 
   @override
@@ -1027,11 +1416,16 @@ class HomeTab extends StatefulWidget {
 
 class _HomeTabState extends State<HomeTab> {
   String? cat;
+  bool mine = false;
   @override
   Widget build(BuildContext context) => ListenableBuilder(
         listenable: store,
         builder: (_, __) {
-          final list = store.posts.where((p) => cat == null || p['categoryId'] == cat).toList();
+          final list = store.posts
+              .where((p) => mine
+                  ? store.myAreas.contains(p['subCategoryId'])
+                  : (cat == null || p['categoryId'] == cat))
+              .toList();
           return Scaffold(
             backgroundColor: bgc,
             appBar: kAppBar(),
@@ -1047,15 +1441,34 @@ class _HomeTabState extends State<HomeTab> {
               if (!store.loading && store.err == null)
                 Breaking(items: store.posts.take(8).toList()),
               if (!store.loading && store.weather.isNotEmpty) WeatherStrip(items: store.weather),
+              if (store.offlineMode)
+                Container(
+                  width: double.infinity,
+                  color: const Color(0xFFFFF4CE),
+                  padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 14),
+                  child: const Text('\u0A91\u0AAB\u0AB2\u0ABE\u0A87\u0AA8 \u0AAE\u0ACB\u0AA1: \u0A9B\u0AC7\u0AB2\u0ACD\u0AB2\u0AC7 \u0AB8\u0AC7\u0AB5 \u0AA5\u0AAF\u0AC7\u0AB2\u0ABE \u0AB8\u0AAE\u0ABE\u0A9A\u0ABE\u0AB0 \u0AAC\u0AA4\u0ABE\u0AB5\u0ABE\u0AAF \u0A9B\u0AC7',
+                      style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700)),
+                ),
               SizedBox(
                 height: 56,
                 child: ListView(
                   scrollDirection: Axis.horizontal,
                   padding: const EdgeInsets.fromLTRB(14, 10, 6, 10),
                   children: [
-                    Pill('\u0AAC\u0AA7\u0ABE \u0AB8\u0AAE\u0ABE\u0A9A\u0ABE\u0AB0', cat == null, () => setState(() => cat = null)),
+                    Pill('\u0AAC\u0AA7\u0ABE \u0AB8\u0AAE\u0ABE\u0A9A\u0ABE\u0AB0', cat == null && !mine, () => setState(() {
+                          cat = null;
+                          mine = false;
+                        })),
+                    if (store.myAreas.isNotEmpty)
+                      Pill('\u0AAE\u0ABE\u0AB0\u0ACB \u0AB5\u0ABF\u0AB8\u0ACD\u0AA4\u0ABE\u0AB0', mine, () => setState(() {
+                            mine = true;
+                            cat = null;
+                          })),
                     for (final c in store.cs)
-                      Pill(c['name'] ?? '', cat == c['id'], () => setState(() => cat = c['id'])),
+                      Pill(c['name'] ?? '', !mine && cat == c['id'], () => setState(() {
+                            cat = c['id'];
+                            mine = false;
+                          })),
                   ],
                 ),
               ),
@@ -1179,13 +1592,21 @@ class _EpaperTabState extends State<EpaperTab> {
       final l = (jsonDecode(r.body)['editions'] as List?) ?? [];
       eds = l.map((e) => Map<String, dynamic>.from(e as Map)).toList();
     } catch (_) {
-      err = '\u0A88-\u0AAA\u0AC7\u0AAA\u0AB0 \u0AB2\u0ACB\u0AA1 \u0AA8 \u0AA5\u0AAF\u0AC1\u0A82. \u0A87\u0AA8\u0ACD\u0A9F\u0AB0\u0AA8\u0AC7\u0A9F \u0AA4\u0AAA\u0ABE\u0AB8\u0ACB.';
+      final off = offline.items
+          .where((i) => i['kind'] == 'epaper')
+          .map((i) => Map<String, dynamic>.from(i['data'] as Map))
+          .toList();
+      if (off.isNotEmpty) {
+        eds = off;
+      } else {
+        err = '\u0A88-\u0AAA\u0AC7\u0AAA\u0AB0 \u0AB2\u0ACB\u0AA1 \u0AA8 \u0AA5\u0AAF\u0AC1\u0A82. \u0A87\u0AA8\u0ACD\u0A9F\u0AB0\u0AA8\u0AC7\u0A9F \u0AA4\u0AAA\u0ABE\u0AB8\u0ACB.';
+      }
     }
     if (mounted) setState(() => loading = false);
   }
 
-  void open(Map<String, dynamic> e) =>
-      Navigator.of(context).push(MaterialPageRoute(builder: (_) => EpaperReader(e: e)));
+  void open(Map<String, dynamic> e) => Navigator.of(context)
+      .push(MaterialPageRoute(builder: (_) => EpaperReader(e: offline.editionFor(e) ?? e)));
 
   @override
   Widget build(BuildContext context) {
@@ -1207,8 +1628,17 @@ class _EpaperTabState extends State<EpaperTab> {
         color: red,
         onRefresh: load,
         child: ListView(padding: const EdgeInsets.all(14), children: [
-          const Text('\u0AA4\u0ABE\u0A9C\u0ACB \u0A85\u0A82\u0A95',
-              style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800, color: onSurf)),
+          Row(children: [
+            const Text('\u0AA4\u0ABE\u0A9C\u0ACB \u0A85\u0A82\u0A95',
+                style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800, color: onSurf)),
+            const Spacer(),
+            TextButton.icon(
+              onPressed: () => Navigator.of(context)
+                  .push(MaterialPageRoute(builder: (_) => const DownloadPage())),
+              icon: const Icon(Icons.download_for_offline, color: red, size: 20),
+              label: const Text('\u0AA1\u0ABE\u0A89\u0AA8\u0AB2\u0ACB\u0AA1 \u0AAE\u0AC7\u0AA8\u0AC7\u0A9C\u0AB0', style: TextStyle(color: red, fontWeight: FontWeight.w700)),
+            ),
+          ]),
           const SizedBox(height: 10),
           Container(
             clipBehavior: Clip.antiAlias,
@@ -1222,11 +1652,7 @@ class _EpaperTabState extends State<EpaperTab> {
                 onTap: () => open(e),
                 child: AspectRatio(
                   aspectRatio: 16 / 10,
-                  child: Image.network(pages.first,
-                      width: double.infinity,
-                      fit: BoxFit.cover,
-                      alignment: Alignment.topCenter,
-                      errorBuilder: (_, __, ___) => Container(color: Colors.black12)),
+                  child: pic(thumbOf(e), width: double.infinity, alignment: Alignment.topCenter),
                 ),
               ),
               Padding(
@@ -1256,6 +1682,7 @@ class _EpaperTabState extends State<EpaperTab> {
                         label: const Text('PDF', style: TextStyle(color: red)),
                       ),
                     ),
+                    OfflineBtn(e: e),
                   ]),
                 ]),
               ),
@@ -1274,9 +1701,12 @@ class _EpaperTabState extends State<EpaperTab> {
                   leading: const Icon(Icons.newspaper, color: red),
                   title: Text('${o['title']}', style: const TextStyle(fontWeight: FontWeight.w700)),
                   subtitle: Text('${o['count']} \u0AB8\u0AAE\u0ABE\u0A9A\u0ABE\u0AB0'),
-                  trailing: IconButton(
-                      icon: const Icon(Icons.picture_as_pdf, color: red),
-                      onPressed: () => openLink('${o['pdf']}')),
+                  trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                    OfflineBtn(e: o),
+                    IconButton(
+                        icon: const Icon(Icons.picture_as_pdf, color: red),
+                        onPressed: () => openLink('${o['pdf']}')),
+                  ]),
                   onTap: () => open(o),
                 ),
               ),
@@ -1320,8 +1750,10 @@ class _EpaperReaderState extends State<EpaperReader> {
     setState(() => busy = true);
     try {
       final pages = (widget.e['pages'] as List).cast<String>();
-      final r = await http.get(Uri.parse(pages[cur]));
-      final img = await decodeImageFromList(r.bodyBytes);
+      final u = pages[cur];
+      final bytes =
+          u.startsWith('/') ? await File(u).readAsBytes() : (await http.get(Uri.parse(u))).bodyBytes;
+      final img = await decodeImageFromList(bytes);
       src = img;
       box = Rect.zero;
       crop = true;
@@ -1478,12 +1910,14 @@ class _EpaperReaderState extends State<EpaperReader> {
             minScale: 1,
             maxScale: 5,
             child: Center(
-              child: Image.network(pages[i],
-                  fit: BoxFit.contain,
-                  loadingBuilder: (c, w, pr) =>
-                      pr == null ? w : const Center(child: CircularProgressIndicator(color: red)),
-                  errorBuilder: (_, __, ___) =>
-                      const Icon(Icons.broken_image, color: Colors.white54, size: 60)),
+              child: pages[i].startsWith('/')
+                  ? Image.file(File(pages[i]), fit: BoxFit.contain)
+                  : Image.network(pages[i],
+                      fit: BoxFit.contain,
+                      loadingBuilder: (c, w, pr) =>
+                          pr == null ? w : const Center(child: CircularProgressIndicator(color: red)),
+                      errorBuilder: (_, __, ___) =>
+                          const Icon(Icons.broken_image, color: Colors.white54, size: 60)),
             ),
           ),
         ),
@@ -1527,10 +1961,10 @@ class _EpaperReaderState extends State<EpaperReader> {
               onPressed: busy ? null : (crop ? stopCrop : startCrop),
               icon: Icon(Icons.content_cut, color: crop ? redC : Colors.white)),
           IconButton(
-              onPressed: () => openLink('${widget.e['pdf']}'),
+              onPressed: () => openPdf('${widget.e['pdf']}'),
               icon: const Icon(Icons.download, color: Colors.white)),
           IconButton(
-              onPressed: () => shareText('KUTCHHNUSURAJ ${widget.e['title']}\n${widget.e['pdf']}'),
+              onPressed: () => shareText('KUTCHHNUSURAJ ${widget.e['title']}\n${'${widget.e['pdf']}'.startsWith('/') ? site : widget.e['pdf']}'),
               icon: const Icon(Icons.share, color: Colors.white)),
         ],
         bottom: busy
@@ -1621,10 +2055,7 @@ class _ShareCardPageState extends State<ShareCardPage> {
                     if (imgs.isNotEmpty)
                       AspectRatio(
                         aspectRatio: 16 / 9,
-                        child: Image.network(imgs.first,
-                            width: double.infinity,
-                            fit: BoxFit.cover,
-                            errorBuilder: (_, __, ___) => Container(color: Colors.black12)),
+                        child: pic(imgs.first, width: double.infinity),
                       ),
                     Padding(
                       padding: const EdgeInsets.fromLTRB(16, 14, 16, 12),
@@ -1720,10 +2151,7 @@ class NewsCard extends StatelessWidget {
             Stack(children: [
               AspectRatio(
                 aspectRatio: big ? 16 / 10 : 16 / 9,
-                child: Image.network(imgs.first,
-                    width: double.infinity,
-                    fit: BoxFit.cover,
-                    errorBuilder: (_, __, ___) => Container(color: Colors.black12)),
+                child: pic(imgs.first, width: double.infinity),
               ),
               Positioned(left: 12, top: 12, child: badge(cat)),
               if (hasVideo)
@@ -1802,7 +2230,7 @@ class Detail extends StatefulWidget {
 class _DetailState extends State<Detail> {
   WebViewController? wc;
   double ratio = .5625;
-  double fs = 18;
+  late double fs = store.fontSize;
   @override
   void initState() {
     super.initState();
@@ -1857,9 +2285,10 @@ class _DetailState extends State<Detail> {
       fi++;
     }
     return ListenableBuilder(
-      listenable: store,
+      listenable: Listenable.merge([store, offline]),
       builder: (_, __) {
         final saved = store.saved.contains(p['id']);
+        final isOff = offline.has('a:${p['id']}');
         return Scaffold(
           backgroundColor: Colors.white,
           appBar: AppBar(
@@ -1869,6 +2298,14 @@ class _DetailState extends State<Detail> {
             title: const Text('KUTCHHNUSURAJ',
                 style: TextStyle(color: red, fontWeight: FontWeight.w800, fontSize: 17)),
             actions: [
+              IconButton(
+                  tooltip: '\u0A91\u0AAB\u0AB2\u0ABE\u0A87\u0AA8 \u0AB8\u0AC7\u0AB5',
+                  onPressed: () async {
+                    final m = await offline.downloadArticle(p);
+                    if (context.mounted) snack(context, m ?? '\u0A91\u0AAB\u0AB2\u0ABE\u0A87\u0AA8 \u0AB8\u0AC7\u0AB5 \u0AA5\u0AAF\u0AC1\u0A82');
+                  },
+                  icon: Icon(isOff ? Icons.download_done : Icons.download_for_offline_outlined,
+                      color: isOff ? const Color(0xFF1D7A46) : onSurf)),
               IconButton(
                   onPressed: () => store.toggleSave(p['id']!),
                   icon: Icon(saved ? Icons.bookmark : Icons.bookmark_border, color: red)),
@@ -1883,10 +2320,7 @@ class _DetailState extends State<Detail> {
             if (wc != null)
               SizedBox(height: w * ratio, child: WebViewWidget(controller: wc!))
             else if (imgs.isNotEmpty)
-              Image.network(imgs.first,
-                  width: double.infinity,
-                  fit: BoxFit.cover,
-                  errorBuilder: (_, __, ___) => const SizedBox.shrink()),
+              pic(imgs.first, width: double.infinity),
             Padding(
               padding: const EdgeInsets.fromLTRB(18, 18, 18, 40),
               child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -2299,4 +2733,448 @@ class _SubmitPageState extends State<SubmitPage> {
       ]),
     );
   }
+}
+
+// ---------- Profile and settings ----------
+Widget secBox(String title, List<Widget> children, {String? sub}) => Container(
+      margin: const EdgeInsets.only(bottom: 14),
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: outV.withOpacity(.5)),
+      ),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Text(title, style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w800, color: onSurf)),
+        if (sub != null)
+          Padding(
+              padding: const EdgeInsets.only(top: 2),
+              child: Text(sub, style: const TextStyle(color: muted, fontSize: 13))),
+        const SizedBox(height: 10),
+        ...children,
+      ]),
+    );
+
+Widget tile(IconData i, String t, String? s, VoidCallback f, {Widget? trailing}) => ListTile(
+      contentPadding: EdgeInsets.zero,
+      leading: CircleAvatar(
+          backgroundColor: const Color(0xFFFFDAD6), child: Icon(i, color: red, size: 22)),
+      title: Text(t, style: const TextStyle(fontWeight: FontWeight.w700, color: onSurf)),
+      subtitle: s == null ? null : Text(s, style: const TextStyle(fontSize: 12.5)),
+      trailing: trailing ?? const Icon(Icons.chevron_right, color: muted),
+      onTap: f,
+    );
+
+class SettingsPage extends StatefulWidget {
+  const SettingsPage({super.key});
+  @override
+  State<SettingsPage> createState() => _SettingsPageState();
+}
+
+class _SettingsPageState extends State<SettingsPage> {
+  String name = '', mobile = '';
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    final p = await SharedPreferences.getInstance();
+    if (!mounted) return;
+    setState(() {
+      name = p.getString('me_name') ?? '';
+      mobile = p.getString('me_mobile') ?? '';
+    });
+  }
+
+  Future<void> editProfile() async {
+    final n = TextEditingController(text: name);
+    final m = TextEditingController(text: mobile);
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('\u0AAA\u0ACD\u0AB0\u0ACB\u0AAB\u0ABE\u0A87\u0AB2 \u0A8F\u0AA1\u0ABF\u0A9F \u0A95\u0AB0\u0ACB'),
+        content: Column(mainAxisSize: MainAxisSize.min, children: [
+          TextField(controller: n, decoration: const InputDecoration(labelText: '\u0AA4\u0AAE\u0ABE\u0AB0\u0AC1\u0A82 \u0AA8\u0ABE\u0AAE')),
+          TextField(
+              controller: m,
+              keyboardType: TextInputType.phone,
+              maxLength: 10,
+              decoration: const InputDecoration(labelText: '\u0AAE\u0ACB\u0AAC\u0ABE\u0A87\u0AB2 \u0AA8\u0A82\u0AAC\u0AB0', counterText: '')),
+        ]),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('\u0AB0\u0AA6 \u0A95\u0AB0\u0ACB')),
+          FilledButton(
+              style: FilledButton.styleFrom(backgroundColor: red),
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('\u0AB8\u0AC7\u0AB5 \u0A95\u0AB0\u0ACB')),
+        ],
+      ),
+    );
+    if (ok == true) {
+      final p = await SharedPreferences.getInstance();
+      await p.setString('me_name', n.text.trim());
+      await p.setString('me_mobile', m.text.trim());
+      _load();
+    }
+  }
+
+  Future<void> clearData() async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('\u0AA1\u0AC7\u0A9F\u0ABE \u0AB8\u0ABE\u0AAB \u0A95\u0AB0\u0AB5\u0ACB \u0A9B\u0AC7?'),
+        content: const Text('\u0AAA\u0ACD\u0AB0\u0ACB\u0AAB\u0ABE\u0A87\u0AB2, \u0AB8\u0ABE\u0A9A\u0AB5\u0AC7\u0AB2\u0ABE \u0AB8\u0AAE\u0ABE\u0A9A\u0ABE\u0AB0, \u0AAA\u0AB8\u0A82\u0AA6 \u0A85\u0AA8\u0AC7 \u0AAE\u0ABE\u0AB0\u0ACB \u0AB5\u0ABF\u0AB8\u0ACD\u0AA4\u0ABE\u0AB0 \u0A86 \u0AAB\u0ACB\u0AA8\u0AAE\u0ABE\u0A82\u0AA5\u0AC0 \u0AB9\u0A9F\u0AC0 \u0A9C\u0AB6\u0AC7.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('\u0AA8\u0ABE')),
+          FilledButton(
+              style: FilledButton.styleFrom(backgroundColor: red),
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('\u0AB9\u0ABE, \u0AB8\u0ABE\u0AAB \u0A95\u0AB0\u0ACB')),
+        ],
+      ),
+    );
+    if (ok == true) {
+      await store.resetLocal();
+      _load();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+        listenable: Listenable.merge([store, offline]),
+        builder: (_, __) {
+          final kid = store.cs.firstWhere((c) => (c['name'] ?? '').toUpperCase() == 'KUTCH',
+              orElse: () => {'id': 'kutch'})['id'];
+          final talukas = store.subs.where((s) => s['categoryId'] == kid).toList();
+          final masked = mobile.length == 10 ? '+91 ${mobile.substring(0, 5)} \u2022\u2022\u2022\u2022\u2022' : '\u0AA8\u0A82\u0AAC\u0AB0 \u0A89\u0AAE\u0AC7\u0AB0\u0ACB';
+          return Scaffold(
+            backgroundColor: bgc,
+            appBar: AppBar(
+              backgroundColor: Colors.white,
+              surfaceTintColor: Colors.white,
+              iconTheme: const IconThemeData(color: onSurf),
+              title: const Text('\u0AAA\u0ACD\u0AB0\u0ACB\u0AAB\u0ABE\u0A87\u0AB2 \u0A85\u0AA8\u0AC7 \u0AB8\u0AC7\u0A9F\u0ABF\u0A82\u0A97\u0ACD\u0AB8',
+                  style: TextStyle(color: red, fontWeight: FontWeight.w800, fontSize: 18)),
+            ),
+            body: ListView(padding: const EdgeInsets.all(14), children: [
+              Container(
+                margin: const EdgeInsets.only(bottom: 14),
+                padding: const EdgeInsets.all(16),
+                decoration: BoxDecoration(color: red, borderRadius: BorderRadius.circular(18)),
+                child: Row(children: [
+                  CircleAvatar(
+                    radius: 30,
+                    backgroundColor: Colors.white,
+                    child: Text(name.isEmpty ? '?' : name.characters.first.toUpperCase(),
+                        style: const TextStyle(color: red, fontSize: 26, fontWeight: FontWeight.w800)),
+                  ),
+                  const SizedBox(width: 14),
+                  Expanded(
+                    child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                      Text(name.isEmpty ? '\u0AA4\u0AAE\u0ABE\u0AB0\u0AC1\u0A82 \u0AA8\u0ABE\u0AAE \u0A89\u0AAE\u0AC7\u0AB0\u0ACB' : name,
+                          style: const TextStyle(
+                              color: Colors.white, fontSize: 20, fontWeight: FontWeight.w800)),
+                      const SizedBox(height: 2),
+                      Text(masked, style: const TextStyle(color: Colors.white70)),
+                    ]),
+                  ),
+                  IconButton(
+                      onPressed: editProfile,
+                      style: IconButton.styleFrom(backgroundColor: Colors.white24),
+                      icon: const Icon(Icons.edit, color: Colors.white)),
+                ]),
+              ),
+              secBox('\u0AAE\u0ABE\u0AB0\u0ACB \u0AB5\u0ABF\u0AB8\u0ACD\u0AA4\u0ABE\u0AB0 \u0AAA\u0AB8\u0A82\u0AA6\u0A97\u0AC0', [
+                if (talukas.isEmpty)
+                  const Text('\u0AB9\u0A9C\u0AC0 \u0A95\u0ACB\u0A88 \u0AA4\u0ABE\u0AB2\u0AC1\u0A95\u0ABE \u0A89\u0AAE\u0AC7\u0AB0\u0ABE\u0AAF\u0ABE \u0AA8\u0AA5\u0AC0.', style: TextStyle(color: muted))
+                else
+                  Wrap(runSpacing: 8, children: [
+                    for (final t in talukas)
+                      Pill(t['name'] ?? '', store.myAreas.contains(t['id']), () => store.toggleArea(t['id']!)),
+                  ]),
+              ], sub: 'Home \u0AAA\u0AB0 "\u0AAE\u0ABE\u0AB0\u0ACB \u0AB5\u0ABF\u0AB8\u0ACD\u0AA4\u0ABE\u0AB0" \u0AAE\u0ABE\u0A82 \u0AA4\u0AAE\u0ABE\u0AB0\u0ABE \u0AA4\u0ABE\u0AB2\u0AC1\u0A95\u0ABE\u0AA8\u0ABE \u0AB8\u0AAE\u0ABE\u0A9A\u0ABE\u0AB0 \u0AAA\u0AB9\u0AC7\u0AB2\u0ABE'),
+              secBox('\u0AB5\u0ABE\u0A82\u0A9A\u0AA8 \u0AB8\u0AC7\u0A9F\u0ABF\u0A82\u0A97\u0ACD\u0AB8', [
+                const Text('\u0A85\u0A95\u0ACD\u0AB7\u0AB0\u0AA8\u0AC1\u0A82 \u0A95\u0AA6', style: TextStyle(fontWeight: FontWeight.w700)),
+                const SizedBox(height: 8),
+                Wrap(runSpacing: 8, children: [
+                  Pill('\u0AA8\u0ABE\u0AA8\u0AC1\u0A82', store.fontSize == 16, () => store.setFont(16)),
+                  Pill('\u0AAE\u0AA7\u0ACD\u0AAF\u0AAE', store.fontSize == 18, () => store.setFont(18)),
+                  Pill('\u0AAE\u0ACB\u0A9F\u0AC1\u0A82', store.fontSize == 21, () => store.setFont(21)),
+                ]),
+                const SizedBox(height: 4),
+                Text('\u0A86 \u0AA8\u0AAE\u0AC2\u0AA8\u0ABE\u0AA8\u0AC1\u0A82 \u0AB2\u0A96\u0ABE\u0AA3 \u0A9B\u0AC7. \u0AB8\u0AAE\u0ABE\u0A9A\u0ABE\u0AB0 \u0A86 \u0A95\u0AA6\u0AAE\u0ABE\u0A82 \u0AB5\u0A82\u0A9A\u0ABE\u0AB6\u0AC7.',
+                    style: TextStyle(fontSize: store.fontSize, height: 1.6)),
+              ]),
+              secBox('\u0A91\u0AAB\u0AB2\u0ABE\u0A87\u0AA8 \u0A85\u0AA8\u0AC7 \u0AB8\u0ABE\u0A9A\u0AB5\u0AC7\u0AB2', [
+                tile(Icons.download_for_offline, '\u0AA1\u0ABE\u0A89\u0AA8\u0AB2\u0ACB\u0AA1 \u0AAE\u0AC7\u0AA8\u0AC7\u0A9C\u0AB0',
+                    '${fmtBytes(offline.used)} \u0AB5\u0AAA\u0AB0\u0ABE\u0AAF\u0AC7\u0AB2 \u2022 ${offline.items.length} \u0AAB\u0ABE\u0A87\u0AB2',
+                    () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const DownloadPage()))),
+                tile(Icons.bookmark, '\u0AAC\u0AC1\u0A95\u0AAE\u0ABE\u0AB0\u0ACD\u0A95 \u0A95\u0AB0\u0AC7\u0AB2\u0ABE \u0AB8\u0AAE\u0ABE\u0A9A\u0ABE\u0AB0', '${store.saved.length} \u0AB8\u0ABE\u0A9A\u0AB5\u0AC7\u0AB2\u0ABE',
+                    () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const SavedTab()))),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('\u0AAC\u0AC1\u0A95\u0AAE\u0ABE\u0AB0\u0ACD\u0A95 \u0AB8\u0ABE\u0AA5\u0AC7 \u0A91\u0AAB\u0AB2\u0ABE\u0A87\u0AA8 \u0AB8\u0AC7\u0AB5',
+                      style: TextStyle(fontWeight: FontWeight.w700)),
+                  subtitle: const Text('\u0AAC\u0AC1\u0A95\u0AAE\u0ABE\u0AB0\u0ACD\u0A95 \u0A95\u0AB0\u0AA4\u0ABE \u0A9C \u0AB2\u0AC7\u0A96 \u0A85\u0AA8\u0AC7 \u0AAB\u0ACB\u0A9F\u0ABE \u0AAB\u0ACB\u0AA8\u0AAE\u0ABE\u0A82 \u0AB8\u0A9A\u0AB5\u0ABE\u0AAF',
+                      style: TextStyle(fontSize: 12.5)),
+                  value: store.autoOffline,
+                  onChanged: store.setAutoOffline,
+                ),
+              ]),
+              secBox('\u0AB8\u0AB9\u0ABE\u0AAF \u0A85\u0AA8\u0AC7 \u0AAE\u0ABE\u0AB9\u0ABF\u0AA4\u0AC0', [
+                tile(Icons.chat, '\u0AB5\u0ACB\u0A9F\u0ACD\u0AB8\u0A8F\u0AAA \u0AA8\u0ACD\u0AAF\u0AC2\u0A9D \u0AB9\u0AC7\u0AB2\u0ACD\u0AAA\u0AB2\u0ABE\u0A87\u0AA8', '\u0AB8\u0AAE\u0ABE\u0A9A\u0ABE\u0AB0 \u0AAE\u0ACB\u0A95\u0AB2\u0ACB \u0A85\u0AA5\u0AB5\u0ABE \u0AB8\u0AAE\u0AB8\u0ACD\u0AAF\u0ABE \u0A9C\u0AA3\u0ABE\u0AB5\u0ACB',
+                    () => openLink('https://wa.me/919825309143?text=${Uri.encodeComponent("\u0AA8\u0AAE\u0AB8\u0ACD\u0AA4\u0AC7")}')),
+                tile(Icons.edit_note, '\u0AB8\u0AAE\u0ABE\u0A9A\u0ABE\u0AB0 / \u0AB0\u0AC0\u0AB2 \u0AAE\u0ACB\u0A95\u0AB2\u0ACB', '\u0A8F\u0AA1\u0AAE\u0ABF\u0AA8\u0AA8\u0AC0 \u0AAE\u0A82\u0A9C\u0AC2\u0AB0\u0AC0 \u0AAA\u0A9B\u0AC0 \u0AAA\u0ACD\u0AB0\u0A95\u0ABE\u0AB6\u0ABF\u0AA4',
+                    () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const SubmitPage()))),
+                tile(Icons.privacy_tip, '\u0AA8\u0ABF\u0AAF\u0AAE\u0ACB \u0A85\u0AA8\u0AC7 \u0AAA\u0ACD\u0AB0\u0ABE\u0A87\u0AB5\u0AB8\u0AC0 \u0AAA\u0ACB\u0AB2\u0ABF\u0AB8\u0AC0', '\u0AB5\u0ABE\u0A9A\u0A95 \u0A85\u0AA7\u0ABF\u0A95\u0ABE\u0AB0 \u0A85\u0AA8\u0AC7 \u0AA1\u0AC7\u0A9F\u0ABE \u0AB8\u0AC1\u0AB0\u0A95\u0ACD\u0AB7\u0ABE',
+                    () => openLink('https://kutchhnusuraj-kns.github.io/kutchhnusuraj-admin/privacy.html')),
+              ]),
+              OutlinedButton.icon(
+                style: OutlinedButton.styleFrom(
+                    foregroundColor: red,
+                    side: const BorderSide(color: red),
+                    minimumSize: const Size.fromHeight(48)),
+                onPressed: clearData,
+                icon: const Icon(Icons.delete_outline),
+                label: const Text('\u0AAE\u0ABE\u0AB0\u0ACB \u0AA1\u0AC7\u0A9F\u0ABE \u0AB8\u0ABE\u0AAB \u0A95\u0AB0\u0ACB'),
+              ),
+              const SizedBox(height: 22),
+              const Center(
+                child: Text('\u0A95\u0A9A\u0ACD\u0A9B\u0AA8\u0AC1\u0A82 \u0AB8\u0AC2\u0AB0\u0A9C \u2022 KutchhnuSuraj\n\u0AB8\u0A82\u0AB8\u0ACD\u0A95\u0AB0\u0AA3 v1.0',
+                    textAlign: TextAlign.center, style: TextStyle(color: muted, fontSize: 12)),
+              ),
+              const SizedBox(height: 30),
+            ]),
+          );
+        },
+      );
+}
+
+// ---------- Download manager ----------
+class DownloadPage extends StatefulWidget {
+  const DownloadPage({super.key});
+  @override
+  State<DownloadPage> createState() => _DownloadPageState();
+}
+
+class _DownloadPageState extends State<DownloadPage> {
+  String filter = 'all';
+  bool syncing = false;
+
+  void openItem(Map<String, dynamic> it) {
+    final data = Map<String, dynamic>.from(it['data'] as Map);
+    if (it['kind'] == 'article') {
+      openPost(context, data.map((k, v) => MapEntry(k, '$v')));
+    } else {
+      final le = offline.editionFor(data) ?? data;
+      Navigator.of(context).push(MaterialPageRoute(builder: (_) => EpaperReader(e: le)));
+    }
+  }
+
+  Future<void> clearAll() async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('\u0AAC\u0AA7\u0AC1\u0A82 \u0A95\u0ACD\u0AB2\u0ABF\u0AAF\u0AB0 \u0A95\u0AB0\u0AB5\u0AC1\u0A82 \u0A9B\u0AC7?'),
+        content: const Text('\u0AAC\u0AA7\u0ABE \u0A91\u0AAB\u0AB2\u0ABE\u0A87\u0AA8 \u0AB2\u0AC7\u0A96 \u0A85\u0AA8\u0AC7 \u0A88-\u0AAA\u0AC7\u0AAA\u0AB0 \u0AAB\u0ACB\u0AA8\u0AAE\u0ABE\u0A82\u0AA5\u0AC0 \u0AB9\u0A9F\u0AC0 \u0A9C\u0AB6\u0AC7.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('\u0AA8\u0ABE')),
+          FilledButton(
+              style: FilledButton.styleFrom(backgroundColor: red),
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('\u0AB9\u0ABE, \u0AB9\u0A9F\u0ABE\u0AB5\u0ACB')),
+        ],
+      ),
+    );
+    if (ok == true) await offline.clearAll();
+  }
+
+  Widget box(Widget child) => Container(
+        margin: const EdgeInsets.only(bottom: 14),
+        padding: const EdgeInsets.all(16),
+        decoration: BoxDecoration(
+          color: Colors.white,
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(color: outV.withOpacity(.5)),
+        ),
+        child: child,
+      );
+
+  Widget statBox(String label, String value) => Expanded(
+        child: Container(
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(color: const Color(0xFFF3F4FA), borderRadius: BorderRadius.circular(12)),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text(label, style: const TextStyle(color: muted, fontSize: 12)),
+            const SizedBox(height: 4),
+            Text(value, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w800, color: onSurf)),
+          ]),
+        ),
+      );
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+        listenable: Listenable.merge([store, offline]),
+        builder: (_, __) {
+          final limit = store.limitMb <= 0 ? 0 : store.limitMb * 1048576;
+          final used = offline.used;
+          final list = offline.items.where((i) => filter == 'all' || i['kind'] == filter).toList();
+          final nA = offline.items.where((i) => i['kind'] == 'article').length;
+          final nE = offline.items.where((i) => i['kind'] == 'epaper').length;
+          return Scaffold(
+            backgroundColor: bgc,
+            appBar: AppBar(
+              backgroundColor: Colors.white,
+              surfaceTintColor: Colors.white,
+              iconTheme: const IconThemeData(color: onSurf),
+              title: const Text('\u0AA1\u0ABE\u0A89\u0AA8\u0AB2\u0ACB\u0AA1 \u0AAE\u0AC7\u0AA8\u0AC7\u0A9C\u0AB0',
+                  style: TextStyle(color: red, fontWeight: FontWeight.w800, fontSize: 18)),
+              actions: [
+                TextButton(
+                    onPressed: offline.items.isEmpty ? null : clearAll,
+                    child: const Text('\u0AAC\u0AA7\u0AC1\u0A82 \u0A95\u0ACD\u0AB2\u0ABF\u0AAF\u0AB0 \u0A95\u0AB0\u0ACB', style: TextStyle(color: red))),
+              ],
+            ),
+            body: ListView(padding: const EdgeInsets.all(14), children: [
+              box(Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text(fmtBytes(used),
+                    style: const TextStyle(fontSize: 30, fontWeight: FontWeight.w800, color: red)),
+                Text(limit == 0 ? '\u0AB5\u0AAA\u0AB0\u0ABE\u0AAF\u0AC7\u0AB2 (\u0A85\u0AAE\u0AB0\u0ACD\u0AAF\u0ABE\u0AA6\u0ABF\u0AA4)' : '\u0AB5\u0AAA\u0AB0\u0ABE\u0AAF\u0AC7\u0AB2 (${fmtBytes(limit)} \u0AAE\u0ABE\u0A82\u0AA5\u0AC0)',
+                    style: const TextStyle(color: muted)),
+                const SizedBox(height: 10),
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(6),
+                  child: LinearProgressIndicator(
+                      value: limit == 0 ? 0 : (used / limit).clamp(0.0, 1.0),
+                      minHeight: 8,
+                      color: red,
+                      backgroundColor: const Color(0xFFEDEDF2)),
+                ),
+                const SizedBox(height: 12),
+                Row(children: [
+                  statBox('\u0AB2\u0AC7\u0A96\u0ACB \u0A85\u0AA8\u0AC7 \u0AAB\u0ACB\u0A9F\u0ABE', fmtBytes(offline.usedOf('article'))),
+                  const SizedBox(width: 10),
+                  statBox('\u0A88-\u0AAA\u0AC7\u0AAA\u0AB0 (PDF)', fmtBytes(offline.usedOf('epaper'))),
+                ]),
+              ])),
+              box(Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                const Text('\u0AE7-\u0A95\u0ACD\u0AB2\u0ABF\u0A95 \u0A91\u0AAB\u0AB2\u0ABE\u0A87\u0AA8 \u0AB8\u0ABF\u0A82\u0A95',
+                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800, color: onSurf)),
+                const SizedBox(height: 2),
+                const Text('\u0AA4\u0ABE\u0A9C\u0ACB \u0A88-\u0AAA\u0AC7\u0AAA\u0AB0 \u0A85\u0A82\u0A95 + \u0AB2\u0AC7\u0A9F\u0AC7\u0AB8\u0ACD\u0A9F \u0AE7\u0AE6 \u0AB8\u0AAE\u0ABE\u0A9A\u0ABE\u0AB0 \u0AA1\u0ABE\u0A89\u0AA8\u0AB2\u0ACB\u0AA1 \u0A95\u0AB0\u0ACB',
+                    style: TextStyle(color: muted, fontSize: 13)),
+                const SizedBox(height: 10),
+                SizedBox(
+                  width: double.infinity,
+                  child: FilledButton.icon(
+                    style: FilledButton.styleFrom(backgroundColor: red),
+                    onPressed: syncing
+                        ? null
+                        : () async {
+                            setState(() => syncing = true);
+                            final n = await offline.syncNow();
+                            if (!mounted) return;
+                            setState(() => syncing = false);
+                            snack(context, n == 0 ? '\u0AAC\u0AA7\u0AC1\u0A82 \u0AAA\u0AB9\u0AC7\u0AB2\u0AC7\u0AA5\u0AC0 \u0AB8\u0ABF\u0A82\u0A95 \u0A9B\u0AC7' : '$n \u0AA8\u0AB5\u0AC0 \u0AAB\u0ABE\u0A87\u0AB2 \u0AB8\u0AC7\u0AB5 \u0AA5\u0A88');
+                          },
+                    icon: syncing
+                        ? const SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2.2))
+                        : const Icon(Icons.sync),
+                    label: const Text('\u0AB9\u0AB5\u0AC7 \u0AB8\u0ABF\u0A82\u0A95 \u0A95\u0AB0\u0ACB'),
+                  ),
+                ),
+              ])),
+              box(Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                const Text('\u0AB8\u0ACD\u0A9F\u0ACB\u0AB0\u0AC7\u0A9C \u0AB8\u0AC7\u0A9F\u0ABF\u0A82\u0A97\u0ACD\u0AB8',
+                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800, color: onSurf)),
+                const SizedBox(height: 4),
+                const Text('\u0AAE\u0AB9\u0AA4\u0ACD\u0AA4\u0AAE \u0AB8\u0A82\u0A97\u0ACD\u0AB0\u0AB9 \u0AAE\u0AB0\u0ACD\u0AAF\u0ABE\u0AA6\u0ABE', style: TextStyle(color: muted, fontSize: 13)),
+                const SizedBox(height: 8),
+                Wrap(runSpacing: 8, children: [
+                  Pill('250 MB', store.limitMb == 250, () => store.setLimit(250)),
+                  Pill('500 MB', store.limitMb == 500, () => store.setLimit(500)),
+                  Pill('1 GB', store.limitMb == 1024, () => store.setLimit(1024)),
+                  Pill('\u0A85\u0AAE\u0AB0\u0ACD\u0AAF\u0ABE\u0AA6\u0ABF\u0AA4', store.limitMb == 0, () => store.setLimit(0)),
+                ]),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('\u0A9C\u0AC2\u0AA8\u0ABE \u0AA1\u0ABE\u0A89\u0AA8\u0AB2\u0ACB\u0AA1 \u0A86\u0AAA\u0AAE\u0AC7\u0AB3\u0AC7 \u0AB9\u0A9F\u0ABE\u0AB5\u0ACB',
+                      style: TextStyle(fontWeight: FontWeight.w700)),
+                  subtitle: const Text('\u0AED \u0AA6\u0ABF\u0AB5\u0AB8 \u0AAA\u0A9B\u0AC0 \u0A91\u0A9F\u0ACB-\u0A95\u0ACD\u0AB2\u0AC0\u0AA8', style: TextStyle(fontSize: 12.5)),
+                  value: store.autoClean,
+                  onChanged: store.setAutoClean,
+                ),
+              ])),
+              for (final k in offline.progress.keys)
+                box(Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  Text(k.startsWith('e:') ? '\u0A88-\u0AAA\u0AC7\u0AAA\u0AB0 \u0AA1\u0ABE\u0A89\u0AA8\u0AB2\u0ACB\u0AA1 \u0AA5\u0ABE\u0AAF \u0A9B\u0AC7\u2026' : '\u0AB2\u0AC7\u0A96 \u0AA1\u0ABE\u0A89\u0AA8\u0AB2\u0ACB\u0AA1 \u0AA5\u0ABE\u0AAF \u0A9B\u0AC7\u2026',
+                      style: const TextStyle(fontWeight: FontWeight.w700)),
+                  const SizedBox(height: 8),
+                  LinearProgressIndicator(value: offline.progress[k], color: red, minHeight: 6),
+                ])),
+              Row(children: [
+                Pill('\u0AAC\u0AA7\u0ABE ${offline.items.length}', filter == 'all', () => setState(() => filter = 'all')),
+                Pill('\u0AB2\u0AC7\u0A96\u0ACB $nA', filter == 'article', () => setState(() => filter = 'article')),
+                Pill('\u0A88-\u0AAA\u0AC7\u0AAA\u0AB0 $nE', filter == 'epaper', () => setState(() => filter = 'epaper')),
+              ]),
+              const SizedBox(height: 10),
+              if (list.isEmpty)
+                const Padding(
+                  padding: EdgeInsets.all(30),
+                  child: Text('\u0AB9\u0A9C\u0AC0 \u0A95\u0A82\u0A88 \u0AA1\u0ABE\u0A89\u0AA8\u0AB2\u0ACB\u0AA1 \u0AA8\u0AA5\u0AC0. \u0AB2\u0AC7\u0A96 \u0AAC\u0AC1\u0A95\u0AAE\u0ABE\u0AB0\u0ACD\u0A95 \u0A95\u0AB0\u0ACB, \u0A85\u0AA5\u0AB5\u0ABE \u0A89\u0AAA\u0AB0 "\u0AB9\u0AB5\u0AC7 \u0AB8\u0ABF\u0A82\u0A95 \u0A95\u0AB0\u0ACB" \u0AA6\u0AAC\u0ABE\u0AB5\u0ACB.',
+                      textAlign: TextAlign.center, style: TextStyle(color: muted)),
+                ),
+              for (final it in list)
+                Container(
+                  margin: const EdgeInsets.only(bottom: 10),
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: Colors.white,
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(color: outV.withOpacity(.5)),
+                  ),
+                  child: Row(children: [
+                    CircleAvatar(
+                      backgroundColor: const Color(0xFFFFDAD6),
+                      child: Icon(it['kind'] == 'epaper' ? Icons.picture_as_pdf : Icons.article, color: red),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                        Text('${it['title']}',
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontWeight: FontWeight.w700, color: onSurf)),
+                        const SizedBox(height: 3),
+                        Text('${it['sub']} \u2022 ${fmtBytes(it['bytes'] as int)} \u2022 ${ago(it['ts'] as int)}',
+                            style: const TextStyle(color: muted, fontSize: 12)),
+                        const SizedBox(height: 8),
+                        Row(children: [
+                          FilledButton(
+                            style: FilledButton.styleFrom(
+                                backgroundColor: red,
+                                visualDensity: VisualDensity.compact,
+                                padding: const EdgeInsets.symmetric(horizontal: 16)),
+                            onPressed: () => openItem(it),
+                            child: Text(it['kind'] == 'epaper' ? '\u0AAA\u0AC7\u0AAA\u0AB0 \u0A9C\u0AC1\u0A93' : '\u0AB5\u0ABE\u0A82\u0A9A\u0ACB'),
+                          ),
+                          const Spacer(),
+                          IconButton(
+                              onPressed: () => offline.remove('${it['key']}'),
+                              icon: const Icon(Icons.delete_outline, color: muted)),
+                        ]),
+                      ]),
+                    ),
+                  ]),
+                ),
+              const SizedBox(height: 30),
+            ]),
+          );
+        },
+      );
 }
