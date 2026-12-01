@@ -23,6 +23,23 @@ jobs:
         run: |
           cat android/app/src/main/AndroidManifest.xml
           grep -q "android.permission.INTERNET" android/app/src/main/AndroidManifest.xml
+      - name: Enable desugaring (needed for notifications)
+        run: |
+          python3 - <<'PY'
+          import glob, re
+          for f in glob.glob('android/app/build.gradle*'):
+              s = open(f).read()
+              kts = f.endswith('.kts')
+              flag = 'isCoreLibraryDesugaringEnabled = true' if kts else 'coreLibraryDesugaringEnabled true'
+              if re.search(r'compileOptions\s*\{', s):
+                  s = re.sub(r'compileOptions\s*\{', 'compileOptions {\n        ' + flag, s, count=1)
+              else:
+                  s = re.sub(r'\nandroid\s*\{', '\nandroid {\n    compileOptions {\n        ' + flag + '\n    }', s, count=1)
+              dep = 'coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")' if kts else "coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.4'"
+              s += '\ndependencies {\n    ' + dep + '\n}\n'
+              open(f, 'w').write(s)
+          PY
+          grep -n "esugaring" android/app/build.gradle*
       - name: Disable lint
         run: |
           sed -i '0,/^android {/s//android {\n    lint {\n        checkReleaseBuilds = false\n        abortOnError = false\n    }/' android/app/build.gradle*
@@ -33,7 +50,14 @@ jobs:
       - run: flutter pub get
       - run: dart run flutter_launcher_icons
       - run: dart run flutter_native_splash:create
-      - run: flutter build apk --release
+      - name: Build APK (retry if Maven is busy)
+        run: |
+          for i in 1 2 3; do
+            flutter build apk --release && break
+            echo "Retry $i"
+            sleep 60
+          done
+          test -f build/app/outputs/flutter-apk/app-release.apk
       - uses: actions/upload-artifact@v4
         with:
           name: kutchhnusuraj-apk
