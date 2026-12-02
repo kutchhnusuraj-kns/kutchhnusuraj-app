@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:ui' as ui;
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
+import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
@@ -12,6 +13,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:webview_flutter/webview_flutter.dart';
+import 'package:workmanager/workmanager.dart';
 import 'package:webview_flutter_android/webview_flutter_android.dart';
 
 const ink = Color(0xFF14110F);
@@ -24,6 +26,8 @@ const site = 'https://kutchhnusuraj-kns.github.io';
 void main() {
   runZonedGuarded(() {
     WidgetsFlutterBinding.ensureInitialized();
+    Workmanager().initialize(callbackDispatcher).catchError((_) {});
+    initNotifications().catchError((_) {});
     runApp(const KnsApp());
   }, (e, s) {});
 }
@@ -590,6 +594,7 @@ class Store extends ChangeNotifier {
   Set<String> myAreas = {};
   double fontSize = 18;
   bool autoOffline = true, autoClean = true, offlineMode = false;
+  bool nNews = false, nMine = false, nEpaper = false, nDnd = true;
   int limitMb = 500;
   bool loading = true;
   String? err;
@@ -601,6 +606,10 @@ class Store extends ChangeNotifier {
     autoOffline = p.getBool('auto_off') ?? true;
     autoClean = p.getBool('auto_clean') ?? true;
     limitMb = p.getInt('limit_mb') ?? 500;
+    nNews = p.getBool('n_news') ?? false;
+    nMine = p.getBool('n_mine') ?? false;
+    nEpaper = p.getBool('n_epaper') ?? false;
+    nDnd = p.getBool('n_dnd') ?? true;
     saved = (p.getStringList('saved') ?? []).toSet();
     likedShorts = (p.getStringList('liked') ?? []).toSet();
   }
@@ -635,15 +644,41 @@ class Store extends ChangeNotifier {
     (await SharedPreferences.getInstance()).setInt('limit_mb', mb);
   }
 
+  Future<void> setNotif(String key, bool v) async {
+    switch (key) {
+      case 'n_news':
+        nNews = v;
+        break;
+      case 'n_mine':
+        nMine = v;
+        break;
+      case 'n_epaper':
+        nEpaper = v;
+        break;
+      case 'n_dnd':
+        nDnd = v;
+        break;
+    }
+    notifyListeners();
+    final p = await SharedPreferences.getInstance();
+    await p.setBool(key, v);
+    await applyNotif();
+  }
+
   Future<void> resetLocal() async {
     final p = await SharedPreferences.getInstance();
-    for (final k in ['saved', 'liked', 'me_name', 'me_mobile', 'areas']) {
+    for (final k in ['saved', 'liked', 'me_name', 'me_mobile', 'areas', 'n_news', 'n_mine', 'n_epaper', 'n_dnd', 'n_last_ts', 'n_last_ep']) {
       await p.remove(k);
     }
     saved = {};
     likedShorts = {};
     myAreas = {};
+    nNews = false;
+    nMine = false;
+    nEpaper = false;
+    nDnd = true;
     notifyListeners();
+    await applyNotif();
   }
 
   Future<void> load() async {
@@ -2907,6 +2942,54 @@ class _SettingsPageState extends State<SettingsPage> {
                 Text('\u0A86 \u0AA8\u0AAE\u0AC2\u0AA8\u0ABE\u0AA8\u0AC1\u0A82 \u0AB2\u0A96\u0ABE\u0AA3 \u0A9B\u0AC7. \u0AB8\u0AAE\u0ABE\u0A9A\u0ABE\u0AB0 \u0A86 \u0A95\u0AA6\u0AAE\u0ABE\u0A82 \u0AB5\u0A82\u0A9A\u0ABE\u0AB6\u0AC7.',
                     style: TextStyle(fontSize: store.fontSize, height: 1.6)),
               ]),
+              secBox('\u0AB8\u0AC2\u0A9A\u0AA8\u0ABE\u0A93', [
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('\u0AAC\u0ACD\u0AB0\u0AC7\u0A95\u0ABF\u0A82\u0A97 / \u0AA8\u0AB5\u0ABE \u0AB8\u0AAE\u0ABE\u0A9A\u0ABE\u0AB0', style: TextStyle(fontWeight: FontWeight.w700)),
+                  subtitle: const Text('\u0AA8\u0AB5\u0ABE \u0AB8\u0AAE\u0ABE\u0A9A\u0ABE\u0AB0 \u0A86\u0AB5\u0AC7 \u0AA4\u0ACD\u0AAF\u0ABE\u0AB0\u0AC7 \u0AB8\u0AC2\u0A9A\u0AA8\u0ABE', style: TextStyle(fontSize: 12.5)),
+                  value: store.nNews,
+                  onChanged: (v) => store.setNotif('n_news', v),
+                ),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('\u0AAB\u0A95\u0ACD\u0AA4 \u0AAE\u0ABE\u0AB0\u0ABE \u0AB5\u0ABF\u0AB8\u0ACD\u0AA4\u0ABE\u0AB0\u0AA8\u0ABE \u0AB8\u0AAE\u0ABE\u0A9A\u0ABE\u0AB0', style: TextStyle(fontWeight: FontWeight.w700)),
+                  subtitle: const Text('\u0A89\u0AAA\u0AB0 "\u0AAE\u0ABE\u0AB0\u0ACB \u0AB5\u0ABF\u0AB8\u0ACD\u0AA4\u0ABE\u0AB0" \u0AAE\u0ABE\u0A82 \u0AAA\u0AB8\u0A82\u0AA6 \u0A95\u0AB0\u0AC7\u0AB2\u0ABE \u0AA4\u0ABE\u0AB2\u0AC1\u0A95\u0ABE', style: TextStyle(fontSize: 12.5)),
+                  value: store.nMine,
+                  onChanged: store.nNews ? (bool v) => store.setNotif('n_mine', v) : null,
+                ),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('\u0AA8\u0AB5\u0ACB \u0A88-\u0AAA\u0AC7\u0AAA\u0AB0 \u0A85\u0A82\u0A95', style: TextStyle(fontWeight: FontWeight.w700)),
+                  subtitle: const Text('\u0AA8\u0AB5\u0ACB \u0A85\u0A82\u0A95 \u0AA4\u0AC8\u0AAF\u0ABE\u0AB0 \u0AA5\u0ABE\u0AAF \u0AA4\u0ACD\u0AAF\u0ABE\u0AB0\u0AC7', style: TextStyle(fontSize: 12.5)),
+                  value: store.nEpaper,
+                  onChanged: (v) => store.setNotif('n_epaper', v),
+                ),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('\u0AB0\u0ABE\u0AA4\u0ACD\u0AB0\u0AC7 \u0AB6\u0ABE\u0A82\u0AA4 \u0AB8\u0AAE\u0AAF', style: TextStyle(fontWeight: FontWeight.w700)),
+                  subtitle: const Text('\u0AB0\u0ABE\u0AA4\u0ACD\u0AB0\u0AC7 \u0AE7\u0AE6 \u0AA5\u0AC0 \u0AB8\u0AB5\u0ABE\u0AB0\u0AC7 \u0AEC \u0AB8\u0AC1\u0AA7\u0AC0 \u0AB8\u0AC2\u0A9A\u0AA8\u0ABE \u0AA8\u0AB9\u0AC0\u0A82', style: TextStyle(fontSize: 12.5)),
+                  value: store.nDnd,
+                  onChanged: (v) => store.setNotif('n_dnd', v),
+                ),
+                Row(children: [
+                  OutlinedButton.icon(
+                    style: OutlinedButton.styleFrom(foregroundColor: red, side: const BorderSide(color: red)),
+                    onPressed: () async {
+                      await testNotif();
+                      if (context.mounted) snack(context, '\u0A9F\u0AC7\u0AB8\u0ACD\u0A9F \u0AB8\u0AC2\u0A9A\u0AA8\u0ABE \u0AAE\u0ACB\u0A95\u0AB2\u0AC0');
+                    },
+                    icon: const Icon(Icons.notifications_active),
+                    label: const Text('\u0A9F\u0AC7\u0AB8\u0ACD\u0A9F \u0AB8\u0AC2\u0A9A\u0AA8\u0ABE'),
+                  ),
+                  const Spacer(),
+                  TextButton(
+                      onPressed: () => openLink('https://dontkillmyapp.com'),
+                      child: const Text('\u0AB8\u0AC2\u0A9A\u0AA8\u0ABE \u0AAE\u0ACB\u0AA1\u0AC0 \u0A86\u0AB5\u0AC7?', style: TextStyle(color: red))),
+                ]),
+                const Text(
+                    '\u0AB8\u0AC2\u0A9A\u0AA8\u0ABE \u0AA6\u0AB0 \u0AE7\u0AEB \u0AAE\u0ABF\u0AA8\u0ABF\u0A9F\u0AC7 \u0AA4\u0AAA\u0ABE\u0AB8\u0ABE\u0AAF \u0A9B\u0AC7. \u0A95\u0AC7\u0A9F\u0AB2\u0ABE\u0A95 \u0AAB\u0ACB\u0AA8\u0AAE\u0ABE\u0A82 Battery / Auto-start \u0AB8\u0AC7\u0A9F\u0ABF\u0A82\u0A97\u0AAE\u0ABE\u0A82 KUTCHHNUSURAJ \u0AA8\u0AC7 Allow \u0A95\u0AB0\u0AB5\u0AC1\u0A82 \u0AAA\u0AA1\u0AC7.',
+                    style: TextStyle(color: muted, fontSize: 12)),
+              ]),
               secBox('\u0A91\u0AAB\u0AB2\u0ABE\u0A87\u0AA8 \u0A85\u0AA8\u0AC7 \u0AB8\u0ABE\u0A9A\u0AB5\u0AC7\u0AB2', [
                 tile(Icons.download_for_offline, '\u0AA1\u0ABE\u0A89\u0AA8\u0AB2\u0ACB\u0AA1 \u0AAE\u0AC7\u0AA8\u0AC7\u0A9C\u0AB0',
                     '${fmtBytes(offline.used)} \u0AB5\u0AAA\u0AB0\u0ABE\u0AAF\u0AC7\u0AB2 \u2022 ${offline.items.length} \u0AAB\u0ABE\u0A87\u0AB2',
@@ -3177,4 +3260,149 @@ class _DownloadPageState extends State<DownloadPage> {
           );
         },
       );
+}
+
+// ---------- Notifications (local, checked in background every 15 min) ----------
+final FlutterLocalNotificationsPlugin notifPlugin = FlutterLocalNotificationsPlugin();
+
+Future<void> initNotifications() async {
+  await notifPlugin.initialize(
+    settings: const InitializationSettings(android: AndroidInitializationSettings('@mipmap/ic_launcher')),
+  );
+}
+
+Future<void> showNotif(int id, String title, String body) async {
+  const details = NotificationDetails(
+    android: AndroidNotificationDetails(
+      'kns_news',
+      '\u0AB8\u0AAE\u0ABE\u0A9A\u0ABE\u0AB0 \u0AB8\u0AC2\u0A9A\u0AA8\u0ABE',
+      channelDescription: 'KUTCHHNUSURAJ news alerts',
+      importance: Importance.high,
+      priority: Priority.high,
+    ),
+  );
+  await notifPlugin.show(id: id, title: title, body: body, notificationDetails: details);
+}
+
+Future<void> testNotif() async {
+  try {
+    await notifPlugin
+        .resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>()
+        ?.requestNotificationsPermission();
+    await showNotif(99, 'KUTCHHNUSURAJ', '\u0AB8\u0AC2\u0A9A\u0AA8\u0ABE \u0A9A\u0ABE\u0AB2\u0AC1 \u0A9B\u0AC7 \u2705');
+  } catch (_) {}
+}
+
+Future<void> applyNotif() async {
+  try {
+    if (store.nNews || store.nEpaper) {
+      await notifPlugin
+          .resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>()
+          ?.requestNotificationsPermission();
+      await Workmanager().registerPeriodicTask('kns-check', 'kns-check', frequency: const Duration(minutes: 15));
+    } else {
+      await Workmanager().cancelByUniqueName('kns-check');
+    }
+  } catch (_) {}
+}
+
+Future<List<Map<String, String>>> fetchLatest(String col, int n) async {
+  final r = await http.post(Uri.parse('$base:runQuery'),
+      headers: {'Content-Type': 'application/json'},
+      body: jsonEncode({
+        'structuredQuery': {
+          'from': [
+            {'collectionId': col}
+          ],
+          'orderBy': [
+            {
+              'field': {'fieldPath': 'createdAt'},
+              'direction': 'DESCENDING'
+            }
+          ],
+          'limit': n
+        }
+      }));
+  if (r.statusCode != 200) throw Exception('HTTP ${r.statusCode}');
+  final j = jsonDecode(r.body) as List;
+  return j.where((e) => e['document'] != null).map<Map<String, String>>((e) {
+    final d = e['document'];
+    final f = (d['fields'] as Map?) ?? {};
+    final m = <String, String>{'id': (d['name'] as String).split('/').last};
+    f.forEach((k, v) => m[k as String] = (v as Map).values.first.toString());
+    return m;
+  }).toList();
+}
+
+Future<void> checkAndNotify() async {
+  final p = await SharedPreferences.getInstance();
+  await p.reload();
+  final news = p.getBool('n_news') ?? false;
+  final mine = p.getBool('n_mine') ?? false;
+  final ep = p.getBool('n_epaper') ?? false;
+  final dnd = p.getBool('n_dnd') ?? true;
+  if (!news && !ep) return;
+  final h = DateTime.now().hour;
+  if (dnd && (h >= 22 || h < 6)) return;
+  await initNotifications();
+
+  if (news) {
+    final all = (await fetchLatest('posts', 15)).where((m) => (m['status'] ?? 'approved') == 'approved').toList();
+    DateTime t(Map<String, String> m) =>
+        DateTime.tryParse(m['createdAt'] ?? '') ?? DateTime.fromMillisecondsSinceEpoch(0);
+    if (all.isNotEmpty) {
+      final newest = all.map(t).reduce((a, b) => a.isAfter(b) ? a : b);
+      final lastS = p.getString('n_last_ts');
+      if (lastS == null) {
+        await p.setString('n_last_ts', newest.toIso8601String());
+      } else {
+        final last = DateTime.tryParse(lastS) ?? newest;
+        var fresh = all.where((m) => t(m).isAfter(last)).toList();
+        if (mine) {
+          final areas = (p.getStringList('areas') ?? []).toSet();
+          fresh = fresh.where((m) => areas.contains(m['subCategoryId'])).toList();
+        }
+        if (fresh.isNotEmpty) {
+          fresh.sort((a, b) => t(b).compareTo(t(a)));
+          String title, body;
+          if (fresh.length == 1) {
+            title = fresh.first['title'] ?? 'KUTCHHNUSURAJ';
+            final d = (fresh.first['description'] ?? '').replaceAll(RegExp(r'\[img\d+\]'), '').trim();
+            body = d.length > 120 ? '${d.substring(0, 120)}\u2026' : d;
+          } else {
+            title = '${fresh.length} \u0AA8\u0AB5\u0ABE \u0AB8\u0AAE\u0ABE\u0A9A\u0ABE\u0AB0';
+            body = fresh.take(3).map((m) => m['title'] ?? '').join(' \u2022 ');
+          }
+          await showNotif(1, title, body);
+        }
+        if (newest.isAfter(last)) await p.setString('n_last_ts', newest.toIso8601String());
+      }
+    }
+  }
+
+  if (ep) {
+    final r = await http.get(Uri.parse('$epaperBase/latest.json?t=${DateTime.now().millisecondsSinceEpoch}'));
+    if (r.statusCode == 200) {
+      final e = Map<String, dynamic>.from(jsonDecode(r.body) as Map);
+      final d = '${e['date']}';
+      final lastE = p.getString('n_last_ep');
+      if (lastE == null) {
+        await p.setString('n_last_ep', d);
+      } else if (lastE != d) {
+        await showNotif(2, '\u0AA8\u0AB5\u0ACB \u0A88-\u0AAA\u0AC7\u0AAA\u0AB0 \u0A85\u0A82\u0A95', '${e['title']} \u2022 ${e['count']} \u0AB8\u0AAE\u0ABE\u0A9A\u0ABE\u0AB0');
+        await p.setString('n_last_ep', d);
+      }
+    }
+  }
+}
+
+@pragma('vm:entry-point')
+void callbackDispatcher() {
+  Workmanager().executeTask((task, inputData) async {
+    try {
+      WidgetsFlutterBinding.ensureInitialized();
+      await checkAndNotify();
+    } catch (_) {}
+    return true;
+  });
 }
