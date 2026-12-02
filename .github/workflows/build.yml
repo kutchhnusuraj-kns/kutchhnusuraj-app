@@ -23,23 +23,6 @@ jobs:
         run: |
           cat android/app/src/main/AndroidManifest.xml
           grep -q "android.permission.INTERNET" android/app/src/main/AndroidManifest.xml
-      - name: Enable desugaring (needed for notifications)
-        run: |
-          python3 - <<'PY'
-          import glob, re
-          for f in glob.glob('android/app/build.gradle*'):
-              s = open(f).read()
-              kts = f.endswith('.kts')
-              flag = 'isCoreLibraryDesugaringEnabled = true' if kts else 'coreLibraryDesugaringEnabled true'
-              if re.search(r'compileOptions\s*\{', s):
-                  s = re.sub(r'compileOptions\s*\{', 'compileOptions {\n        ' + flag, s, count=1)
-              else:
-                  s = re.sub(r'\nandroid\s*\{', '\nandroid {\n    compileOptions {\n        ' + flag + '\n    }', s, count=1)
-              dep = 'coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")' if kts else "coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.4'"
-              s += '\ndependencies {\n    ' + dep + '\n}\n'
-              open(f, 'w').write(s)
-          PY
-          grep -n "esugaring" android/app/build.gradle*
       - name: Disable lint
         run: |
           sed -i '0,/^android {/s//android {\n    lint {\n        checkReleaseBuilds = false\n        abortOnError = false\n    }/' android/app/build.gradle*
@@ -47,17 +30,43 @@ jobs:
         run: |
           mkdir -p fonts
           for w in Regular Medium SemiBold Bold; do curl -sSL --fail -o fonts/HindVadodara-$w.ttf https://raw.githubusercontent.com/google/fonts/main/ofl/hindvadodara/HindVadodara-$w.ttf; done
-      - run: flutter pub get
+      - name: Pub get
+        shell: bash
+        run: flutter pub get 2>&1 | tee -a build.log
       - run: dart run flutter_launcher_icons
       - run: dart run flutter_native_splash:create
-      - name: Build APK (retry if Maven is busy)
+      - name: Build APK (retry only if network is busy)
+        shell: bash
         run: |
           for i in 1 2 3; do
-            flutter build apk --release && break
-            echo "Retry $i"
-            sleep 60
+            flutter build apk --release > attempt.log 2>&1 || true
+            cat attempt.log
+            cat attempt.log >> build.log
+            if [ -f build/app/outputs/flutter-apk/app-release.apk ]; then break; fi
+            if grep -q -E "429|Too Many Requests|timed out|Connection reset|Could not GET" attempt.log; then
+              echo "Network busy, retry $i"
+              sleep 60
+            else
+              break
+            fi
           done
           test -f build/app/outputs/flutter-apk/app-release.apk
+      - name: Show error summary
+        if: failure()
+        shell: bash
+        run: |
+          {
+            echo "### BUILD ERROR - aa box no screenshot moklo"
+            echo '```'
+            if [ -f build.log ]; then
+              grep -n -E "Error|error:|What went wrong|FAILURE|Execution failed|Could not|requires|isn't|not found|Unresolved|Exception" build.log | head -30
+              echo "----- last lines -----"
+              tail -n 25 build.log
+            else
+              echo "build.log nathi (build step pehla j fail thayu)"
+            fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
           name: kutchhnusuraj-apk
