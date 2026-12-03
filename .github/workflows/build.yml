@@ -6,9 +6,6 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        shell: bash
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -18,60 +15,28 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
-      - name: Prepare
-        id: prep
+      - run: mkdir -p lib && cp main.dart lib/main.dart
+      - run: flutter create --platforms=android --org com.kutchhnusuraj --project-name kutchhnusuraj .
+      - run: sed -i 's|<application|<uses-permission android:name="android.permission.INTERNET"/>\n    <application|' android/app/src/main/AndroidManifest.xml
+      - run: sed -i 's|android:label="[^"]*"|android:label="Kutchhnusuraj"|' android/app/src/main/AndroidManifest.xml
+      - name: Check manifest
         run: |
-          mkdir -p lib
-          cp main.dart lib/main.dart
-          touch build.log
-      - name: Create android project
-        id: create
-        run: flutter create --platforms=android --org com.kutchhnusuraj --project-name kutchhnusuraj . 2>&1 | tee -a build.log || true
-      - name: Manifest
-        id: manifest
-        run: |
-          sed -i 's|<application|<uses-permission android:name="android.permission.INTERNET"/>\n    <application|' android/app/src/main/AndroidManifest.xml
-          sed -i 's|android:label="[^"]*"|android:label="Kutchhnusuraj"|' android/app/src/main/AndroidManifest.xml
+          cat android/app/src/main/AndroidManifest.xml
           grep -q "android.permission.INTERNET" android/app/src/main/AndroidManifest.xml
-      - name: Enable desugaring (needed for notifications)
-        id: desugar
-        run: |
-          cat > patch.py <<'PY'
-          import glob, re
-          for f in glob.glob('android/app/build.gradle*'):
-              s = open(f).read()
-              kts = f.endswith('.kts')
-              flag = 'isCoreLibraryDesugaringEnabled = true' if kts else 'coreLibraryDesugaringEnabled true'
-              if re.search(r'compileOptions\s*\{', s):
-                  s = re.sub(r'compileOptions\s*\{', 'compileOptions {\n        ' + flag, s, count=1)
-              else:
-                  s = re.sub(r'\nandroid\s*\{', '\nandroid {\n    compileOptions {\n        ' + flag + '\n    }', s, count=1)
-              dep = 'coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")' if kts else "coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.4'"
-              s += '\ndependencies {\n    ' + dep + '\n}\n'
-              open(f, 'w').write(s)
-          PY
-          python3 patch.py 2>&1 | tee -a build.log
-          grep -n "esugaring" android/app/build.gradle* | tee -a build.log
       - name: Disable lint
-        id: lint
         run: |
           sed -i '0,/^android {/s//android {\n    lint {\n        checkReleaseBuilds = false\n        abortOnError = false\n    }/' android/app/build.gradle*
       - name: Download Gujarati font
-        id: fonts
         run: |
           mkdir -p fonts
           for w in Regular Medium SemiBold Bold; do curl -sSL --fail -o fonts/HindVadodara-$w.ttf https://raw.githubusercontent.com/google/fonts/main/ofl/hindvadodara/HindVadodara-$w.ttf; done
       - name: Pub get
-        id: pubget
+        shell: bash
         run: flutter pub get 2>&1 | tee -a build.log
-      - name: App icon
-        id: icons
-        run: dart run flutter_launcher_icons 2>&1 | tee -a build.log
-      - name: Splash
-        id: splash
-        run: dart run flutter_native_splash:create 2>&1 | tee -a build.log
+      - run: dart run flutter_launcher_icons
+      - run: dart run flutter_native_splash:create
       - name: Build APK (retry only if network is busy)
-        id: build
+        shell: bash
         run: |
           for i in 1 2 3; do
             flutter build apk --release > attempt.log 2>&1 || true
@@ -86,25 +51,23 @@ jobs:
             fi
           done
           test -f build/app/outputs/flutter-apk/app-release.apk
-      - uses: actions/upload-artifact@v4
-        with:
-          name: kutchhnusuraj-apk
-          path: build/app/outputs/flutter-apk/app-release.apk
       - name: Show error summary
         if: failure()
+        shell: bash
         run: |
           {
             echo "### BUILD ERROR - aa box no screenshot moklo"
             echo '```'
-            echo "prep=${{ steps.prep.outcome }} create=${{ steps.create.outcome }} manifest=${{ steps.manifest.outcome }} desugar=${{ steps.desugar.outcome }}"
-            echo "lint=${{ steps.lint.outcome }} fonts=${{ steps.fonts.outcome }} pubget=${{ steps.pubget.outcome }} icons=${{ steps.icons.outcome }} splash=${{ steps.splash.outcome }} build=${{ steps.build.outcome }}"
-            echo "----- errors -----"
             if [ -f build.log ]; then
-              grep -n -E "Error|error:|What went wrong|FAILURE|Execution failed|Could not|requires|isn't|not found|Unresolved|Exception|version solving|Because" build.log | head -25
+              grep -n -E "Error|error:|What went wrong|FAILURE|Execution failed|Could not|requires|isn't|not found|Unresolved|Exception" build.log | head -30
               echo "----- last lines -----"
               tail -n 25 build.log
             else
-              echo "build.log nathi"
+              echo "build.log nathi (build step pehla j fail thayu)"
             fi
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kutchhnusuraj-apk
+          path: build/app/outputs/flutter-apk/app-release.apk
