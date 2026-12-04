@@ -31,16 +31,25 @@ void main() {
 class KnsApp extends StatelessWidget {
   const KnsApp({super.key});
   @override
-  Widget build(BuildContext context) => MaterialApp(
-        debugShowCheckedModeBanner: false,
-        title: 'Kutchhnusuraj',
-        theme: ThemeData(
-          useMaterial3: true,
-          fontFamily: 'Hind',
-          colorScheme: ColorScheme.fromSeed(seedColor: red),
-          scaffoldBackgroundColor: bgc,
-        ),
-        home: const Boot(),
+  Widget build(BuildContext context) => ListenableBuilder(
+        listenable: store,
+        builder: (_, __) {
+          final dark = store.themeMode == 1 ||
+              (store.themeMode == 2 &&
+                  WidgetsBinding.instance.platformDispatcher.platformBrightness == Brightness.dark);
+          return MaterialApp(
+            debugShowCheckedModeBanner: false,
+            title: 'Kutchhnusuraj',
+            theme: ThemeData(
+              useMaterial3: true,
+              fontFamily: 'Hind',
+              colorScheme: ColorScheme.fromSeed(seedColor: red),
+              scaffoldBackgroundColor: bgc,
+              appBarTheme: AppBarTheme(systemOverlayStyle: dark ? SystemUiOverlayStyle.light : null),
+            ),
+            home: const Boot(),
+          );
+        },
       );
 }
 
@@ -589,6 +598,7 @@ class Store extends ChangeNotifier {
   Set<String> likedShorts = {};
   Set<String> myAreas = {};
   double fontSize = 18;
+  int themeMode = 0; // 0 light, 1 dark, 2 system
   bool autoOffline = true, autoClean = true, offlineMode = false;
   int limitMb = 500;
   bool loading = true;
@@ -597,12 +607,19 @@ class Store extends ChangeNotifier {
   Future<void> loadSettings() async {
     final p = await SharedPreferences.getInstance();
     fontSize = p.getDouble('font') ?? 18;
+    themeMode = p.getInt('theme') ?? 0;
     myAreas = (p.getStringList('areas') ?? []).toSet();
     autoOffline = p.getBool('auto_off') ?? true;
     autoClean = p.getBool('auto_clean') ?? true;
     limitMb = p.getInt('limit_mb') ?? 500;
     saved = (p.getStringList('saved') ?? []).toSet();
     likedShorts = (p.getStringList('liked') ?? []).toSet();
+  }
+
+  Future<void> setTheme(int v) async {
+    themeMode = v;
+    notifyListeners();
+    (await SharedPreferences.getInstance()).setInt('theme', v);
   }
 
   Future<void> setFont(double v) async {
@@ -1065,11 +1082,16 @@ List<String> imgsOf(Map<String, String> p) {
 }
 
 Widget pic(String u,
-    {BoxFit fit = BoxFit.cover, double? width, double? height, Alignment alignment = Alignment.center}) {
+    {BoxFit fit = BoxFit.cover,
+    double? width,
+    double? height,
+    Alignment alignment = Alignment.center,
+    bool filter = true}) {
   Widget err(BuildContext c, Object e, StackTrace? st) => Container(color: Colors.black12);
-  return u.startsWith('/')
+  final w = u.startsWith('/')
       ? Image.file(File(u), width: width, height: height, fit: fit, alignment: alignment, errorBuilder: err)
       : Image.network(u, width: width, height: height, fit: fit, alignment: alignment, errorBuilder: err);
+  return filter ? unf(w) : w;
 }
 
 Widget badge(String t) => Container(
@@ -1080,7 +1102,9 @@ Widget badge(String t) => Container(
               color: Colors.white, fontSize: 11, fontWeight: FontWeight.w800, letterSpacing: .6)),
     );
 
-Widget netImg(String u) => ClipRRect(
+Widget netImg(String u) => unf(rawNetImg(u));
+
+Widget rawNetImg(String u) => ClipRRect(
       borderRadius: BorderRadius.circular(12),
       child: u.startsWith('/')
           ? Image.file(File(u), width: double.infinity, fit: BoxFit.cover)
@@ -1183,7 +1207,7 @@ PreferredSizeWidget kAppBar() => AppBar(
             padding: const EdgeInsets.all(2),
             decoration: BoxDecoration(
                 color: Colors.white, shape: BoxShape.circle, border: Border.all(color: outV)),
-            child: Image.asset('logo.png')),
+            child: unf(Image.asset('logo.png'))),
         const SizedBox(width: 10),
         const Text('KUTCHHNUSURAJ',
             style: TextStyle(color: red, fontWeight: FontWeight.w800, letterSpacing: .5, fontSize: 18)),
@@ -1345,7 +1369,7 @@ class _ShellState extends State<Shell> {
     ];
     return Scaffold(
       body: pages[tab],
-      bottomNavigationBar: tab == 2 ? null : NavigationBar(
+      bottomNavigationBar: tab == 2 ? null : TNavigationBar(
         backgroundColor: Colors.white,
         indicatorColor: const Color(0xFFFFDAD6),
         selectedIndex: tab,
@@ -1426,7 +1450,7 @@ class _HomeTabState extends State<HomeTab> {
                   ? store.myAreas.contains(p['subCategoryId'])
                   : (cat == null || p['categoryId'] == cat))
               .toList();
-          return Scaffold(
+          return TScaffold(
             backgroundColor: bgc,
             appBar: kAppBar(),
             floatingActionButton: FloatingActionButton.extended(
@@ -1498,7 +1522,7 @@ class _KutchTabState extends State<KutchTab> {
           final list = store.posts
               .where((p) => p['categoryId'] == kid && (sub == null || p['subCategoryId'] == sub))
               .toList();
-          return Scaffold(
+          return TScaffold(
             backgroundColor: bgc,
             appBar: kAppBar(),
             body: Column(children: [
@@ -1538,7 +1562,7 @@ class SavedTab extends StatelessWidget {
         listenable: store,
         builder: (_, __) {
           final list = store.posts.where((p) => store.saved.contains(p['id'])).toList();
-          return Scaffold(
+          return TScaffold(
             backgroundColor: bgc,
             appBar: kAppBar(),
             body: Column(children: [
@@ -1715,7 +1739,7 @@ class _EpaperTabState extends State<EpaperTab> {
         ]),
       );
     }
-    return Scaffold(backgroundColor: bgc, appBar: kAppBar(), body: body);
+    return TScaffold(backgroundColor: bgc, appBar: kAppBar(), body: body);
   }
 }
 
@@ -2055,7 +2079,7 @@ class _ShareCardPageState extends State<ShareCardPage> {
                     if (imgs.isNotEmpty)
                       AspectRatio(
                         aspectRatio: 16 / 9,
-                        child: pic(imgs.first, width: double.infinity),
+                        child: pic(imgs.first, width: double.infinity, filter: false),
                       ),
                     Padding(
                       padding: const EdgeInsets.fromLTRB(16, 14, 16, 12),
@@ -2289,7 +2313,7 @@ class _DetailState extends State<Detail> {
       builder: (_, __) {
         final saved = store.saved.contains(p['id']);
         final isOff = offline.has('a:${p['id']}');
-        return Scaffold(
+        return TScaffold(
           backgroundColor: Colors.white,
           appBar: AppBar(
             backgroundColor: Colors.white,
@@ -2339,7 +2363,7 @@ class _DetailState extends State<Detail> {
                           color: Colors.white,
                           shape: BoxShape.circle,
                           border: Border.all(color: red)),
-                      child: Image.asset('logo.png')),
+                      child: unf(Image.asset('logo.png'))),
                   const SizedBox(width: 10),
                   const Text('KUTCHHNUSURAJ',
                       style: TextStyle(fontWeight: FontWeight.w800, fontSize: 13)),
@@ -2644,7 +2668,7 @@ class _SubmitPageState extends State<SubmitPage> {
     if (ok) {
       await showDialog(
           context: context,
-          builder: (ctx) => AlertDialog(
+          builder: (ctx) => TAlertDialog(
                 title: const Text('\u0A86\u0AAD\u0ABE\u0AB0!'),
                 content: const Text(
                     '\u0AA4\u0AAE\u0ABE\u0AB0\u0AC0 \u0AB5\u0ABF\u0A97\u0AA4 \u0A8F\u0AA1\u0AAE\u0ABF\u0AA8\u0AA8\u0AC0 \u0AAE\u0A82\u0A9C\u0AC2\u0AB0\u0AC0 \u0AAE\u0ABE\u0A9F\u0AC7 \u0AAE\u0ACB\u0A95\u0AB2\u0ABE\u0A88 \u0A97\u0A88 \u0A9B\u0AC7. \u0AAE\u0A82\u0A9C\u0AC2\u0AB0\u0AC0 \u0AAE\u0AB3\u0ACD\u0AAF\u0ABE \u0AAA\u0A9B\u0AC0 \u0A9C \u0A8F\u0AAA\u0AAE\u0ABE\u0A82 \u0AA6\u0AC7\u0A96\u0ABE\u0AB6\u0AC7.'),
@@ -2680,7 +2704,7 @@ class _SubmitPageState extends State<SubmitPage> {
   @override
   Widget build(BuildContext context) {
     final reel = kind == 'reel';
-    return Scaffold(
+    return TScaffold(
       backgroundColor: bgc,
       appBar: AppBar(
         backgroundColor: Colors.white,
@@ -2793,7 +2817,7 @@ class _SettingsPageState extends State<SettingsPage> {
     final m = TextEditingController(text: mobile);
     final ok = await showDialog<bool>(
       context: context,
-      builder: (ctx) => AlertDialog(
+      builder: (ctx) => TAlertDialog(
         title: const Text('\u0AAA\u0ACD\u0AB0\u0ACB\u0AAB\u0ABE\u0A87\u0AB2 \u0A8F\u0AA1\u0ABF\u0A9F \u0A95\u0AB0\u0ACB'),
         content: Column(mainAxisSize: MainAxisSize.min, children: [
           TextField(controller: n, decoration: const InputDecoration(labelText: '\u0AA4\u0AAE\u0ABE\u0AB0\u0AC1\u0A82 \u0AA8\u0ABE\u0AAE')),
@@ -2823,7 +2847,7 @@ class _SettingsPageState extends State<SettingsPage> {
   Future<void> clearData() async {
     final ok = await showDialog<bool>(
       context: context,
-      builder: (ctx) => AlertDialog(
+      builder: (ctx) => TAlertDialog(
         title: const Text('\u0AA1\u0AC7\u0A9F\u0ABE \u0AB8\u0ABE\u0AAB \u0A95\u0AB0\u0AB5\u0ACB \u0A9B\u0AC7?'),
         content: const Text('\u0AAA\u0ACD\u0AB0\u0ACB\u0AAB\u0ABE\u0A87\u0AB2, \u0AB8\u0ABE\u0A9A\u0AB5\u0AC7\u0AB2\u0ABE \u0AB8\u0AAE\u0ABE\u0A9A\u0ABE\u0AB0, \u0AAA\u0AB8\u0A82\u0AA6 \u0A85\u0AA8\u0AC7 \u0AAE\u0ABE\u0AB0\u0ACB \u0AB5\u0ABF\u0AB8\u0ACD\u0AA4\u0ABE\u0AB0 \u0A86 \u0AAB\u0ACB\u0AA8\u0AAE\u0ABE\u0A82\u0AA5\u0AC0 \u0AB9\u0A9F\u0AC0 \u0A9C\u0AB6\u0AC7.'),
         actions: [
@@ -2849,7 +2873,7 @@ class _SettingsPageState extends State<SettingsPage> {
               orElse: () => {'id': 'kutch'})['id'];
           final talukas = store.subs.where((s) => s['categoryId'] == kid).toList();
           final masked = mobile.length == 10 ? '+91 ${mobile.substring(0, 5)} \u2022\u2022\u2022\u2022\u2022' : '\u0AA8\u0A82\u0AAC\u0AB0 \u0A89\u0AAE\u0AC7\u0AB0\u0ACB';
-          return Scaffold(
+          return TScaffold(
             backgroundColor: bgc,
             appBar: AppBar(
               backgroundColor: Colors.white,
@@ -2896,6 +2920,14 @@ class _SettingsPageState extends State<SettingsPage> {
                   ]),
               ], sub: 'Home \u0AAA\u0AB0 "\u0AAE\u0ABE\u0AB0\u0ACB \u0AB5\u0ABF\u0AB8\u0ACD\u0AA4\u0ABE\u0AB0" \u0AAE\u0ABE\u0A82 \u0AA4\u0AAE\u0ABE\u0AB0\u0ABE \u0AA4\u0ABE\u0AB2\u0AC1\u0A95\u0ABE\u0AA8\u0ABE \u0AB8\u0AAE\u0ABE\u0A9A\u0ABE\u0AB0 \u0AAA\u0AB9\u0AC7\u0AB2\u0ABE'),
               secBox('\u0AB5\u0ABE\u0A82\u0A9A\u0AA8 \u0AB8\u0AC7\u0A9F\u0ABF\u0A82\u0A97\u0ACD\u0AB8', [
+                const Text('\u0AA5\u0AC0\u0AAE', style: TextStyle(fontWeight: FontWeight.w700)),
+                const SizedBox(height: 8),
+                Wrap(runSpacing: 8, children: [
+                  Pill('\u0AB2\u0ABE\u0A87\u0A9F', store.themeMode == 0, () => store.setTheme(0)),
+                  Pill('\u0AA1\u0ABE\u0AB0\u0ACD\u0A95', store.themeMode == 1, () => store.setTheme(1)),
+                  Pill('\u0AB8\u0ABF\u0AB8\u0ACD\u0A9F\u0AAE', store.themeMode == 2, () => store.setTheme(2)),
+                ]),
+                const SizedBox(height: 14),
                 const Text('\u0A85\u0A95\u0ACD\u0AB7\u0AB0\u0AA8\u0AC1\u0A82 \u0A95\u0AA6', style: TextStyle(fontWeight: FontWeight.w700)),
                 const SizedBox(height: 8),
                 Wrap(runSpacing: 8, children: [
@@ -2976,7 +3008,7 @@ class _DownloadPageState extends State<DownloadPage> {
   Future<void> clearAll() async {
     final ok = await showDialog<bool>(
       context: context,
-      builder: (ctx) => AlertDialog(
+      builder: (ctx) => TAlertDialog(
         title: const Text('\u0AAC\u0AA7\u0AC1\u0A82 \u0A95\u0ACD\u0AB2\u0ABF\u0AAF\u0AB0 \u0A95\u0AB0\u0AB5\u0AC1\u0A82 \u0A9B\u0AC7?'),
         content: const Text('\u0AAC\u0AA7\u0ABE \u0A91\u0AAB\u0AB2\u0ABE\u0A87\u0AA8 \u0AB2\u0AC7\u0A96 \u0A85\u0AA8\u0AC7 \u0A88-\u0AAA\u0AC7\u0AAA\u0AB0 \u0AAB\u0ACB\u0AA8\u0AAE\u0ABE\u0A82\u0AA5\u0AC0 \u0AB9\u0A9F\u0AC0 \u0A9C\u0AB6\u0AC7.'),
         actions: [
@@ -3023,7 +3055,7 @@ class _DownloadPageState extends State<DownloadPage> {
           final list = offline.items.where((i) => filter == 'all' || i['kind'] == filter).toList();
           final nA = offline.items.where((i) => i['kind'] == 'article').length;
           final nE = offline.items.where((i) => i['kind'] == 'epaper').length;
-          return Scaffold(
+          return TScaffold(
             backgroundColor: bgc,
             appBar: AppBar(
               backgroundColor: Colors.white,
@@ -3177,4 +3209,83 @@ class _DownloadPageState extends State<DownloadPage> {
           );
         },
       );
+}
+
+// ---------- Dark mode (smart invert: light pages become dark, photos stay normal) ----------
+final ColorFilter darkFilter = ColorFilter.matrix(<double>[
+  0.574, -1.430, -0.144, 0, 269,
+  -0.426, -0.430, -0.144, 0, 269,
+  -0.426, -1.430, 0.856, 0, 269,
+  0, 0, 0, 1, 0,
+]);
+
+bool isDark(BuildContext c) =>
+    store.themeMode == 1 ||
+    (store.themeMode == 2 && MediaQuery.platformBrightnessOf(c) == Brightness.dark);
+
+Widget themed(Widget w) => ListenableBuilder(
+      listenable: store,
+      builder: (c, _) => isDark(c) ? ColorFiltered(colorFilter: darkFilter, child: w) : w,
+    );
+
+// puts photos and logos back to normal colours inside a dark page
+Widget unf(Widget w) => ListenableBuilder(
+      listenable: store,
+      builder: (c, _) => isDark(c) ? ColorFiltered(colorFilter: darkFilter, child: w) : w,
+    );
+
+class TScaffold extends StatelessWidget {
+  final Color? backgroundColor;
+  final PreferredSizeWidget? appBar;
+  final Widget? body;
+  final Widget? bottomNavigationBar;
+  final Widget? floatingActionButton;
+  const TScaffold(
+      {super.key,
+      this.backgroundColor,
+      this.appBar,
+      this.body,
+      this.bottomNavigationBar,
+      this.floatingActionButton});
+  @override
+  Widget build(BuildContext context) => themed(Scaffold(
+        backgroundColor: backgroundColor,
+        appBar: appBar,
+        body: body,
+        bottomNavigationBar: bottomNavigationBar,
+        floatingActionButton: floatingActionButton,
+      ));
+}
+
+class TNavigationBar extends StatelessWidget {
+  final Color? backgroundColor;
+  final Color? indicatorColor;
+  final int selectedIndex;
+  final ValueChanged<int>? onDestinationSelected;
+  final List<Widget> destinations;
+  const TNavigationBar(
+      {super.key,
+      this.backgroundColor,
+      this.indicatorColor,
+      required this.selectedIndex,
+      this.onDestinationSelected,
+      required this.destinations});
+  @override
+  Widget build(BuildContext context) => themed(NavigationBar(
+        backgroundColor: backgroundColor,
+        indicatorColor: indicatorColor,
+        selectedIndex: selectedIndex,
+        onDestinationSelected: onDestinationSelected,
+        destinations: destinations,
+      ));
+}
+
+class TAlertDialog extends StatelessWidget {
+  final Widget? title;
+  final Widget? content;
+  final List<Widget>? actions;
+  const TAlertDialog({super.key, this.title, this.content, this.actions});
+  @override
+  Widget build(BuildContext context) =>
+      themed(AlertDialog(title: title, content: content, actions: actions));
 }
