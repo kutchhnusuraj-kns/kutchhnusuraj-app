@@ -6,6 +6,8 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      ADMOB_APP_ID: ca-app-pub-3940256099942544~3347511713
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -23,6 +25,23 @@ jobs:
         run: |
           cat android/app/src/main/AndroidManifest.xml
           grep -q "android.permission.INTERNET" android/app/src/main/AndroidManifest.xml
+      - name: AdMob manifest (app id + safe start)
+        run: |
+          cat > admob.py <<'PY'
+          import os
+          f = 'android/app/src/main/AndroidManifest.xml'
+          s = open(f).read()
+          if 'xmlns:tools' not in s:
+              s = s.replace('<manifest ', '<manifest xmlns:tools="http://schemas.android.com/tools" ', 1)
+          app_id = os.environ['ADMOB_APP_ID']
+          add = ('<meta-data android:name="com.google.android.gms.ads.APPLICATION_ID" android:value="%s"/>\n'
+                 '        <provider android:name="com.google.android.gms.ads.MobileAdsInitProvider" '
+                 'android:authorities="${applicationId}.mobileadsinitprovider" tools:node="remove"/>\n    ') % app_id
+          s = s.replace('</application>', add + '</application>', 1)
+          open(f, 'w').write(s)
+          PY
+          python3 admob.py
+          grep -n -E "APPLICATION_ID|MobileAdsInitProvider|xmlns:tools" android/app/src/main/AndroidManifest.xml | tee -a build.log
       - name: Disable lint
         run: |
           sed -i '0,/^android {/s//android {\n    lint {\n        checkReleaseBuilds = false\n        abortOnError = false\n    }/' android/app/build.gradle*
