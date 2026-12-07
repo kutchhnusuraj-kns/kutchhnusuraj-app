@@ -2,10 +2,11 @@ name: Build APK
 on:
   workflow_dispatch:
     inputs:
-      test:
-        description: 'Nano test app build karvi (main_test.dart)'
-        type: boolean
-        default: false
+      stage:
+        description: 'full = asli app, test = nano app, noads = nano app + ads plugin vagar, bare = nano app + koi plugin nahi'
+        type: choice
+        options: [full, test, noads, bare]
+        default: full
   push:
     branches: [main]
 jobs:
@@ -22,7 +23,7 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
-      - run: mkdir -p lib && cp ${{ inputs.test && 'main_test.dart' || 'main.dart' }} lib/main.dart
+      - run: mkdir -p lib && cp ${{ contains(fromJSON('["test","noads","bare"]'), inputs.stage) && 'main_test.dart' || 'main.dart' }} lib/main.dart
       - run: flutter create --platforms=android --org com.kutchhnusuraj --project-name kutchhnusuraj .
       - run: sed -i 's|<application|<uses-permission android:name="android.permission.INTERNET"/>\n    <application|' android/app/src/main/AndroidManifest.xml
       - run: sed -i 's|android:label="[^"]*"|android:label="Kutchhnusuraj"|' android/app/src/main/AndroidManifest.xml
@@ -31,6 +32,7 @@ jobs:
           cat android/app/src/main/AndroidManifest.xml
           grep -q "android.permission.INTERNET" android/app/src/main/AndroidManifest.xml
       - name: AdMob manifest (app id + safe start)
+        if: inputs.stage != 'noads' && inputs.stage != 'bare'
         run: |
           cat > admob.py <<'PY'
           import os
@@ -53,11 +55,24 @@ jobs:
         run: |
           mkdir -p fonts
           for w in Regular Medium SemiBold Bold; do curl -sSL --fail -o fonts/HindVadodara-$w.ttf https://raw.githubusercontent.com/google/fonts/main/ofl/hindvadodara/HindVadodara-$w.ttf; done
+      - name: Trim pubspec for test stages
+        if: inputs.stage == 'noads' || inputs.stage == 'bare'
+        run: |
+          if [ "${{ inputs.stage }}" = "noads" ]; then
+            sed -i '/google_mobile_ads/d' pubspec.yaml
+          else
+            printf 'name: kutchhnusuraj\ndescription: test\npublish_to: none\nversion: 1.0.0+1\nenvironment:\n  sdk: ">=3.3.0 <4.0.0"\ndependencies:\n  flutter:\n    sdk: flutter\nflutter:\n  uses-material-design: true\n' > pubspec.yaml
+          fi
+          cat pubspec.yaml
       - name: Pub get
         shell: bash
         run: flutter pub get 2>&1 | tee -a build.log
-      - run: dart run flutter_launcher_icons
-      - run: dart run flutter_native_splash:create
+      - name: Launcher icons
+        if: inputs.stage != 'bare'
+        run: dart run flutter_launcher_icons
+      - name: Native splash
+        if: inputs.stage != 'bare'
+        run: dart run flutter_native_splash:create
       - name: Build APK (retry only if network is busy)
         shell: bash
         run: |
