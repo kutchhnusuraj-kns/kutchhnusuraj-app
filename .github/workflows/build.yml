@@ -36,6 +36,16 @@ jobs:
         run: |
           cat android/app/src/main/AndroidManifest.xml
           grep -q "android.permission.INTERNET" android/app/src/main/AndroidManifest.xml
+      - name: Disable Impeller (Mali GPU crash fix)
+        run: |
+          python3 - <<'PY'
+          f = 'android/app/src/main/AndroidManifest.xml'
+          s = open(f).read()
+          m = '<meta-data android:name="io.flutter.embedding.android.EnableImpeller" android:value="false"/>\n    '
+          s = s.replace('</application>', m + '</application>', 1)
+          open(f, 'w').write(s)
+          PY
+          grep -n EnableImpeller android/app/src/main/AndroidManifest.xml
       - name: AdMob manifest (app id + safe start)
         if: inputs.stage != 'noads' && inputs.stage != 'bare'
         run: |
@@ -46,13 +56,12 @@ jobs:
           if 'xmlns:tools' not in s:
               s = s.replace('<manifest ', '<manifest xmlns:tools="http://schemas.android.com/tools" ', 1)
           app_id = os.environ['ADMOB_APP_ID']
-          add = ('<meta-data android:name="com.google.android.gms.ads.APPLICATION_ID" android:value="%s"/>\n'
-                 '        <meta-data android:name="io.flutter.embedding.android.EnableImpeller" android:value="false"/>\n    ') % app_id
+          add = ('<meta-data android:name="com.google.android.gms.ads.APPLICATION_ID" android:value="%s"/>\n    ') % app_id
           s = s.replace('</application>', add + '</application>', 1)
           open(f, 'w').write(s)
           PY
           python3 admob.py
-          grep -n -E "APPLICATION_ID|EnableImpeller|xmlns:tools" android/app/src/main/AndroidManifest.xml | tee -a build.log
+          grep -n -E "APPLICATION_ID|xmlns:tools" android/app/src/main/AndroidManifest.xml | tee -a build.log
       - name: Disable lint
         run: |
           sed -i '0,/^android {/s//android {\n    lint {\n        checkReleaseBuilds = false\n        abortOnError = false\n    }/' android/app/build.gradle*
