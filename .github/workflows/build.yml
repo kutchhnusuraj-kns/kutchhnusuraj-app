@@ -34,14 +34,12 @@ jobs:
           if 'xmlns:tools' not in s:
               s = s.replace('<manifest ', '<manifest xmlns:tools="http://schemas.android.com/tools" ', 1)
           app_id = os.environ['ADMOB_APP_ID']
-          add = ('<meta-data android:name="com.google.android.gms.ads.APPLICATION_ID" android:value="%s"/>\n'
-                 '        <provider android:name="com.google.android.gms.ads.MobileAdsInitProvider" '
-                 'android:authorities="${applicationId}.mobileadsinitprovider" tools:node="remove"/>\n    ') % app_id
+          add = ('<meta-data android:name="com.google.android.gms.ads.APPLICATION_ID" android:value="%s"/>\n    ') % app_id
           s = s.replace('</application>', add + '</application>', 1)
           open(f, 'w').write(s)
           PY
           python3 admob.py
-          grep -n -E "APPLICATION_ID|MobileAdsInitProvider|xmlns:tools" android/app/src/main/AndroidManifest.xml | tee -a build.log
+          grep -n -E "APPLICATION_ID|xmlns:tools" android/app/src/main/AndroidManifest.xml | tee -a build.log
       - name: Disable lint
         run: |
           sed -i '0,/^android {/s//android {\n    lint {\n        checkReleaseBuilds = false\n        abortOnError = false\n    }/' android/app/build.gradle*
@@ -54,6 +52,26 @@ jobs:
         run: flutter pub get 2>&1 | tee -a build.log
       - run: dart run flutter_launcher_icons
       - run: dart run flutter_native_splash:create
+      - name: Gradle mirror (avoids Maven Central busy errors)
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat > ~/.gradle/init.d/mirror.gradle <<'G'
+          def mirrorUrl = 'https://maven-central.storage-download.googleapis.com/maven2/'
+          beforeSettings { settings ->
+              settings.pluginManagement.repositories {
+                  maven { url = uri(mirrorUrl) }
+              }
+          }
+          allprojects {
+              buildscript.repositories {
+                  maven { url = uri(mirrorUrl) }
+              }
+              repositories {
+                  maven { url = uri(mirrorUrl) }
+              }
+          }
+          G
+          cat ~/.gradle/init.d/mirror.gradle
       - name: Build APK (retry only if network is busy)
         shell: bash
         run: |
