@@ -1,6 +1,11 @@
 name: Build APK
 on:
   workflow_dispatch:
+    inputs:
+      test:
+        description: 'Nano test app build karvi (main_test.dart)'
+        type: boolean
+        default: false
   push:
     branches: [main]
 jobs:
@@ -17,7 +22,7 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
-      - run: mkdir -p lib && cp main.dart lib/main.dart
+      - run: mkdir -p lib && cp ${{ inputs.test && 'main_test.dart' || 'main.dart' }} lib/main.dart
       - run: flutter create --platforms=android --org com.kutchhnusuraj --project-name kutchhnusuraj .
       - run: sed -i 's|<application|<uses-permission android:name="android.permission.INTERNET"/>\n    <application|' android/app/src/main/AndroidManifest.xml
       - run: sed -i 's|android:label="[^"]*"|android:label="Kutchhnusuraj"|' android/app/src/main/AndroidManifest.xml
