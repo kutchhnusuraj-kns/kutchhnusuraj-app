@@ -1,16 +1,6 @@
 name: Build APK
 on:
   workflow_dispatch:
-    inputs:
-      stage:
-        description: 'full = asli app (ads vagar), bare = nano test app'
-        type: choice
-        options: [full, bare]
-        default: full
-      flutter_version:
-        description: 'Flutter version (khali = latest stable). Test mate: 3.24.5'
-        type: string
-        default: ''
   push:
     branches: [main]
 jobs:
@@ -25,8 +15,7 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
-          flutter-version: ${{ inputs.flutter_version || 'any' }}
-      - run: mkdir -p lib && cp ${{ inputs.stage == 'bare' && 'main_test.dart' || 'main.dart' }} lib/main.dart
+      - run: mkdir -p lib && cp main.dart lib/main.dart
       - run: flutter create --platforms=android --org com.kutchhnusuraj --project-name kutchhnusuraj .
       - run: sed -i 's|<application|<uses-permission android:name="android.permission.INTERNET"/>\n    <application|' android/app/src/main/AndroidManifest.xml
       - run: sed -i 's|android:label="[^"]*"|android:label="Kutchhnusuraj"|' android/app/src/main/AndroidManifest.xml
@@ -34,16 +23,6 @@ jobs:
         run: |
           cat android/app/src/main/AndroidManifest.xml
           grep -q "android.permission.INTERNET" android/app/src/main/AndroidManifest.xml
-      - name: Disable Impeller (Mali GPU crash fix)
-        run: |
-          python3 - <<'PY'
-          f = 'android/app/src/main/AndroidManifest.xml'
-          s = open(f).read()
-          m = '<meta-data android:name="io.flutter.embedding.android.EnableImpeller" android:value="false"/>\n    '
-          s = s.replace('</application>', m + '</application>', 1)
-          open(f, 'w').write(s)
-          PY
-          grep -n EnableImpeller android/app/src/main/AndroidManifest.xml
       - name: Disable lint
         run: |
           sed -i '0,/^android {/s//android {\n    lint {\n        checkReleaseBuilds = false\n        abortOnError = false\n    }/' android/app/build.gradle*
@@ -51,25 +30,36 @@ jobs:
         run: |
           mkdir -p fonts
           for w in Regular Medium SemiBold Bold; do curl -sSL --fail -o fonts/HindVadodara-$w.ttf https://raw.githubusercontent.com/google/fonts/main/ofl/hindvadodara/HindVadodara-$w.ttf; done
-      - name: Trim pubspec for bare test
-        if: inputs.stage == 'bare'
-        run: |
-          printf 'name: kutchhnusuraj\ndescription: test\npublish_to: none\nversion: 1.0.0+1\nenvironment:\n  sdk: ">=3.3.0 <4.0.0"\ndependencies:\n  flutter:\n    sdk: flutter\nflutter:\n  uses-material-design: true\n' > pubspec.yaml
-          cat pubspec.yaml
       - name: Pub get
         shell: bash
         run: flutter pub get 2>&1 | tee -a build.log
-      - name: Launcher icons
-        if: inputs.stage != 'bare'
-        run: dart run flutter_launcher_icons
-      - name: Native splash
-        if: inputs.stage != 'bare'
-        run: dart run flutter_native_splash:create
+      - run: dart run flutter_launcher_icons
+      - run: dart run flutter_native_splash:create
+      - name: Gradle mirror (avoids Maven Central busy errors)
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat > ~/.gradle/init.d/mirror.gradle <<'G'
+          def mirrorUrl = 'https://maven-central.storage-download.googleapis.com/maven2/'
+          beforeSettings { settings ->
+              settings.pluginManagement.repositories {
+                  maven { url = uri(mirrorUrl) }
+              }
+          }
+          allprojects {
+              buildscript.repositories {
+                  maven { url = uri(mirrorUrl) }
+              }
+              repositories {
+                  maven { url = uri(mirrorUrl) }
+              }
+          }
+          G
+          cat ~/.gradle/init.d/mirror.gradle
       - name: Build APK (retry only if network is busy)
         shell: bash
         run: |
           for i in 1 2 3; do
-            flutter build apk --release --no-shrink > attempt.log 2>&1 || true
+            flutter build apk --release > attempt.log 2>&1 || true
             cat attempt.log
             cat attempt.log >> build.log
             if [ -f build/app/outputs/flutter-apk/app-release.apk ]; then break; fi
