@@ -95,31 +95,4 @@ jobs:
             cat attempt.log
             cat attempt.log >> build.log
             if [ -f build/app/outputs/flutter-apk/app-release.apk ]; then break; fi
-            if grep -q -E "429|Too Many Requests|timed out|Connection reset|Could not GET" attempt.log; then
-              echo "Network busy, retry $i"
-              sleep 60
-            else
-              break
-            fi
-          done
-          test -f build/app/outputs/flutter-apk/app-release.apk
-      - name: Show error summary
-        if: failure()
-        shell: bash
-        run: |
-          {
-            echo "### BUILD ERROR - aa box no screenshot moklo"
-            echo '```'
-            if [ -f build.log ]; then
-              grep -n -E "Error|error:|What went wrong|FAILURE|Execution failed|Could not|requires|isn't|not found|Unresolved|Exception" build.log | head -30
-              echo "----- last lines -----"
-              tail -n 25 build.log
-            else
-              echo "build.log nathi (build step pehla j fail thayu)"
-            fi
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: kutchhnusuraj-apk
-          path: build/app/outputs/flutter-apk/app-release.apk
+            if grep -q -E "429|Too Many Requests|timed out|Connection reset
