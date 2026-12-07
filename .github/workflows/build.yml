@@ -56,7 +56,7 @@ jobs:
         shell: bash
         run: |
           for i in 1 2 3; do
-            flutter build apk --release > attempt.log 2>&1 || true
+            flutter build apk --release --no-shrink > attempt.log 2>&1 || true
             cat attempt.log
             cat attempt.log >> build.log
             if [ -f build/app/outputs/flutter-apk/app-release.apk ]; then break; fi
