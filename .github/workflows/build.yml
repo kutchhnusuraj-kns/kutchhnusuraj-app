@@ -27,7 +27,7 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
-        flutter-version: ${{ inputs.flutter_version || 'any' }}
+      - flutter-version: ${{ inputs.flutter_version || 'any' }}
       - run: mkdir -p lib && cp ${{ contains(fromJSON('["test","noads","bare"]'), inputs.stage) && 'main_test.dart' || 'main.dart' }} lib/main.dart
       - run: flutter create --platforms=android --org com.kutchhnusuraj --project-name kutchhnusuraj .
       - run: sed -i 's|<application|<uses-permission android:name="android.permission.INTERNET"/>\n    <application|' android/app/src/main/AndroidManifest.xml
