@@ -7,6 +7,10 @@ on:
         type: choice
         options: [full, test, noads, bare]
         default: full
+      flutter_version:
+        description: 'Flutter version (khali = latest stable). Test mate: 3.24.5'
+        type: string
+        default: ''
   push:
     branches: [main]
 jobs:
@@ -23,6 +27,7 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+          flutter-version: ${{ inputs.flutter_version }}
       - run: mkdir -p lib && cp ${{ contains(fromJSON('["test","noads","bare"]'), inputs.stage) && 'main_test.dart' || 'main.dart' }} lib/main.dart
       - run: flutter create --platforms=android --org com.kutchhnusuraj --project-name kutchhnusuraj .
       - run: sed -i 's|<application|<uses-permission android:name="android.permission.INTERNET"/>\n    <application|' android/app/src/main/AndroidManifest.xml
