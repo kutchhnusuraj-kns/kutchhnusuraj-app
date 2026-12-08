@@ -35,42 +35,39 @@ jobs:
         run: flutter pub get 2>&1 | tee -a build.log
       - run: dart run flutter_launcher_icons
       - run: dart run flutter_native_splash:create
-      - name: Gradle mirror (avoids Maven Central busy errors)
-        run: |
-          mkdir -p ~/.gradle/init.d
-          cat > ~/.gradle/init.d/mirror.gradle <<'G'
-          def mirrorUrl = 'https://maven-central.storage-download.googleapis.com/maven2/'
-          beforeSettings { settings ->
-              settings.pluginManagement.repositories {
-                  maven { url = uri(mirrorUrl) }
-              }
-          }
-          allprojects {
-              buildscript.repositories {
-                  maven { url = uri(mirrorUrl) }
-              }
-              repositories {
-                  maven { url = uri(mirrorUrl) }
-              }
-          }
-          G
-          cat ~/.gradle/init.d/mirror.gradle
+      - name: Restore Gradle cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ github.run_id }}
+          restore-keys: |
+            gradle-
       - name: Build APK (retry only if network is busy)
         shell: bash
         run: |
-          for i in 1 2 3; do
+          for i in 1 2 3 4 5; do
             flutter build apk --release > attempt.log 2>&1 || true
             cat attempt.log
             cat attempt.log >> build.log
             if [ -f build/app/outputs/flutter-apk/app-release.apk ]; then break; fi
             if grep -q -E "429|Too Many Requests|timed out|Connection reset|Could not GET" attempt.log; then
               echo "Network busy, retry $i"
-              sleep 60
+              sleep 90
             else
               break
             fi
           done
           test -f build/app/outputs/flutter-apk/app-release.apk
+      - name: Save Gradle cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ github.run_id }}
       - name: Show error summary
         if: failure()
         shell: bash
